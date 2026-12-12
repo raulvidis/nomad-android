@@ -122,6 +122,7 @@ fun TerminalStatusBar(
     modifier: Modifier = Modifier,
     isAiOnline: Boolean = true,
     batteryPercent: Int = 0,
+    onSettingsClick: () -> Unit = {},
 ) {
     val colors = LocalNomadColors.current
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.US) }
@@ -181,7 +182,9 @@ fun TerminalStatusBar(
             imageVector = Icons.Filled.Settings,
             contentDescription = "Settings",
             tint = colors.primary,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier
+                .size(20.dp)
+                .clickable(onClick = onSettingsClick),
         )
     }
 }

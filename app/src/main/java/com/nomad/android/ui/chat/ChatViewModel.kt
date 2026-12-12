@@ -130,6 +130,30 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
+    }
+
+    /** Leaves the active session and returns to the session list. */
+    fun showSessionList() {
+        streamingJob?.cancel()
+        streamingJob = null
+        messagesCollectionJob?.cancel()
+        messagesCollectionJob = null
+        _uiState.update {
+            it.copy(
+                error = null,
+                data = it.data.copy(
+                    currentSessionId = null,
+                    messages = emptyList(),
+                    isStreaming = false,
+                    messageQueue = emptyList(),
+                    contextTokenCount = 0
+                )
+            )
+        }
+    }
+
     fun newSession() {
         streamingJob?.cancel()
         streamingJob = null
@@ -161,6 +185,8 @@ class ChatViewModel @Inject constructor(
                     data = it.data.copy(
                         currentSessionId = sessionId,
                         messages = emptyList(),
+                        isStreaming = false,
+                        messageQueue = emptyList(),
                         sessions = listOf(session) + it.data.sessions,
                         contextTokenCount = 0
                     )
@@ -318,6 +344,7 @@ class ChatViewModel @Inject constructor(
         messagesCollectionJob = null
 
         val userMessage = ChatMessage(
+            id = nextTransientId(),
             sessionId = sessionId,
             role = "user",
             content = content,
@@ -385,10 +412,14 @@ class ChatViewModel @Inject constructor(
             var errorMessage: String? = null
 
             fun apply(event: AgentEvent) {
-                val current = _uiState.value.data.messages
-                val (msgs, st) = ChatTurnReducer.reduce(current, reducerState, event, sessionId, ::nextTransientId)
-                reducerState = st
-                _uiState.update { it.copy(data = it.data.copy(messages = msgs)) }
+                val prev = reducerState
+                var next = prev
+                _uiState.update {
+                    val (msgs, st) = ChatTurnReducer.reduce(it.data.messages, prev, event, sessionId, ::nextTransientId)
+                    next = st
+                    it.copy(data = it.data.copy(messages = msgs))
+                }
+                reducerState = next
             }
 
             try {
@@ -539,6 +570,7 @@ class ChatViewModel @Inject constructor(
         tag: String
     ): Boolean {
         val compacted = messages.take(1) + ChatMessage(
+            id = nextTransientId(),
             sessionId = messages.first().sessionId,
             role = "assistant",
             content = "[${messages.size - 4} earlier messages compacted]",

@@ -3,6 +3,8 @@ package com.nomad.android.ui.navigation
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.navArgument
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import com.nomad.android.ui.chat.ChatScreen
@@ -42,8 +44,11 @@ fun NomadNavHost(
         composable(Routes.NOTES) {
             NotesScreen(navController = navController)
         }
-        composable(Routes.NOTE_EDITOR) { backStackEntry ->
-            val noteId = backStackEntry.arguments?.getString("noteId")?.toLongOrNull() ?: -1L
+        composable(
+            Routes.NOTE_EDITOR,
+            arguments = listOf(navArgument("noteId") { type = NavType.LongType }),
+        ) { backStackEntry ->
+            val noteId = backStackEntry.arguments?.getLong("noteId") ?: -1L
             NoteEditorScreen(noteId = noteId, navController = navController)
         }
         composable(Routes.SETTINGS) {

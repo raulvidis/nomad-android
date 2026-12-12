@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.nomad.android.data.local.entity.NoteEntity
 import com.nomad.android.data.repository.NoteRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,12 +41,15 @@ class NotesViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(NotesUiState(isLoading = true))
     val uiState: StateFlow<NotesUiState> = _uiState.asStateFlow()
 
+    private var collectJob: Job? = null
+
     init {
         loadNotes()
     }
 
     fun loadNotes() {
-        viewModelScope.launch {
+        collectJob?.cancel()
+        collectJob = viewModelScope.launch {
             noteRepository.getAllNotes().collect { result ->
                 _uiState.update { state ->
                     when {
@@ -71,7 +75,8 @@ class NotesViewModel @Inject constructor(
             loadNotes()
             return
         }
-        viewModelScope.launch {
+        collectJob?.cancel()
+        collectJob = viewModelScope.launch {
             noteRepository.searchNotes(query).collect { result ->
                 _uiState.update { state ->
                     state.copy(

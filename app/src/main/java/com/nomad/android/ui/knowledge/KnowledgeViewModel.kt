@@ -8,6 +8,9 @@ import com.nomad.android.data.local.entity.SearchHistoryEntity
 import com.nomad.android.data.repository.SearchRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import com.nomad.android.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,9 +58,9 @@ class KnowledgeViewModel @Inject constructor(
         _uiState.update { it.copy(isLoading = true, error = null) }
 
         viewModelScope.launch {
-            val bundledArticles = loadBundledContent()
-            val zimArticles = loadZimArticles()
-            val allArticles = bundledArticles + zimArticles
+            val allArticles = withContext(Dispatchers.IO) {
+                loadBundledContent() + loadZimArticles()
+            }
 
             val categories = listOf("All") + allArticles.map { it.category }.distinct().sorted()
 
@@ -76,9 +79,7 @@ class KnowledgeViewModel @Inject constructor(
 
     private fun loadBundledContent(): List<Article> {
         return try {
-            val json = context.resources.openRawResource(
-                context.resources.getIdentifier("survival_content", "raw", context.packageName)
-            ).bufferedReader().use { it.readText() }
+            val json = context.resources.openRawResource(R.raw.survival_content).bufferedReader().use { it.readText() }
 
             val parser = org.json.JSONObject(json)
             val articlesArray = parser.getJSONArray("articles")
@@ -97,6 +98,8 @@ class KnowledgeViewModel @Inject constructor(
                 )
             }
             articles
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Fallback to hardcoded content if JSON fails
             getFallbackArticles()
@@ -124,6 +127,8 @@ class KnowledgeViewModel @Inject constructor(
                 }
             }
             articles
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             emptyList()
         }

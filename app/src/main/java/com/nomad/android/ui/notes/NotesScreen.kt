@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import com.nomad.android.R
 import com.nomad.android.ui.components.TerminalButton
@@ -78,13 +77,11 @@ fun NotesScreen(
             onToggleSearch = { viewModel.toggleSearch() },
             onNoteClick = { noteId ->
                 navController.navigate("notes/$noteId") {
-                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                     launchSingleTop = true
                 }
             },
             onNewNote = {
                 navController.navigate("notes/-1") {
-                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                     launchSingleTop = true
                 }
             },

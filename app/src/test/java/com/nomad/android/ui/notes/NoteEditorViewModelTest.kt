@@ -61,4 +61,27 @@ class NoteEditorViewModelTest {
         // not inserts a new row.
         assertEquals(42L, vm.uiState.value.noteId)
     }
+
+    @Test
+    fun saveAndNavigateBack_awaitsSaveBeforeInvokingCallback() = runTest(mainDispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Result<Long>>()
+        val suspendingRepo = mock<NoteRepository>()
+        whenever(suspendingRepo.saveNote(any(), any(), isNull())).thenAnswer {
+            runBlocking { gate.await() }
+        }
+        val vm = NoteEditorViewModel(suspendingRepo)
+        vm.updateTitle("Back test")
+        vm.updateContent("content")
+
+        var navigated = false
+        gate.complete(Result.success(99L))
+        vm.saveAndNavigateBack { navigated = true }
+        // Before coroutine runs, callback must not have fired synchronously.
+        org.junit.Assert.assertFalse("onDone must wait until save coroutine runs", navigated)
+
+        advanceUntilIdle()
+
+        org.junit.Assert.assertTrue("onDone must fire after save completes", navigated)
+        assertEquals(99L, vm.uiState.value.noteId)
+    }
 }

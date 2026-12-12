@@ -31,9 +31,13 @@ import com.nomad.android.ui.navigation.NomadNavHost
 @Composable
 fun NomadApp() {
     val onboardingViewModel: OnboardingViewModel = hiltViewModel()
-    val isOnboardingComplete by onboardingViewModel.isOnboardingComplete.collectAsStateWithLifecycle(initialValue = false)
+    // null = DataStore not read yet; avoids flashing onboarding on cold start.
+    val isOnboardingComplete: Boolean? by onboardingViewModel.isOnboardingComplete
+        .collectAsStateWithLifecycle(initialValue = null)
+    val isAiReady by onboardingViewModel.isAiReady.collectAsStateWithLifecycle()
     val onboardingState by onboardingViewModel.uiState.collectAsStateWithLifecycle()
-    val showOnboarding = !isOnboardingComplete && !onboardingState.data.isComplete
+    val showOnboarding = isOnboardingComplete == false && !onboardingState.data.isComplete
+    val isLoadingPrefs = isOnboardingComplete == null && !onboardingState.data.isComplete
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: "dashboard"
@@ -61,9 +65,15 @@ fun NomadApp() {
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(currentRoute) {
+        onboardingViewModel.refreshAiStatus()
+    }
+
     NomadTheme {
         CrtScreen {
-            if (showOnboarding) {
+            if (isLoadingPrefs) {
+                // Blank themed frame while the onboarding flag loads.
+            } else if (showOnboarding) {
                 OnboardingScreen(viewModel = onboardingViewModel)
             } else {
                 Column(
@@ -72,8 +82,13 @@ fun NomadApp() {
                         .systemBarsPadding(),
                 ) {
                     TerminalStatusBar(
-                        isAiOnline = onboardingState.data.selectedModel.isNotEmpty(),
+                        isAiOnline = isAiReady,
                         batteryPercent = batteryPercent,
+                        onSettingsClick = {
+                            navController.navigate(com.nomad.android.ui.navigation.Routes.SETTINGS) {
+                                launchSingleTop = true
+                            }
+                        },
                     )
                     NomadNavHost(navController = navController, modifier = Modifier.weight(1f))
                     TerminalBottomNav(navController = navController, currentRoute = currentRoute)

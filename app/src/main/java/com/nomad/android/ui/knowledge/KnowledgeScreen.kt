@@ -72,12 +72,6 @@ fun KnowledgeScreen(
         uiState.data.articles.isEmpty() -> TerminalEmptyScreen(
             message = "No articles available. Download content packs in Settings.",
         )
-        uiState.data.filteredArticles.isEmpty() && uiState.data.searchQuery.isNotBlank() -> TerminalEmptyScreen(
-            message = "No articles match '${uiState.data.searchQuery}'",
-        )
-        uiState.data.filteredArticles.isEmpty() -> TerminalEmptyScreen(
-            message = "No articles in this category. Download content packs in Settings.",
-        )
         else -> KnowledgeContent(
             data = uiState.data,
             onSearch = { viewModel.search(it) },
@@ -96,7 +90,7 @@ private fun KnowledgeContent(
     onSelectCategory: (String) -> Unit,
     onToggleFavorite: (String) -> Unit,
 ) {
-    var searchText by remember { mutableStateOf("") }
+    var searchText by remember { mutableStateOf(data.searchQuery) }
 
     LaunchedEffect(searchText) {
         delay(300)
@@ -172,8 +166,20 @@ private fun KnowledgeContent(
 
         var expandedArticleId by remember { mutableStateOf<String?>(null) }
 
+        if (data.filteredArticles.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (data.searchQuery.isNotBlank()) "No articles match '${data.searchQuery}'"
+                    else "No articles in this category. Download content packs in Settings.",
+                    color = PhosphorGreenDim,
+                    fontFamily = SpaceGroteskRegular,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+
         LazyColumn(
-            modifier = Modifier.weight(1f),
+            modifier = if (data.filteredArticles.isEmpty()) Modifier else Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(data.filteredArticles, key = { it.id }) { article ->
@@ -231,6 +237,15 @@ private fun KnowledgeContent(
                                 fontSize = 14.sp,
                             )
                         }
+                        Text(
+                            text = if (article.isFavorite) "\u2605" else "\u2606",
+                            color = TertiaryAmber,
+                            fontFamily = SpaceGroteskRegular,
+                            fontSize = 18.sp,
+                            modifier = Modifier
+                                .clickable { onToggleFavorite(article.id) }
+                                .padding(horizontal = 8.dp),
+                        )
                         Text(
                             text = if (isExpanded) "[-]" else "[+]",
                             color = PhosphorGreen,

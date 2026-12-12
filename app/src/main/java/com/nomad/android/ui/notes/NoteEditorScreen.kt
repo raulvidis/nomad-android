@@ -68,16 +68,19 @@ fun NoteEditorScreen(
         viewModel.loadNote(noteId)
     }
 
+    val onBack = {
+        viewModel.saveAndNavigateBack { navController.popBackStack() }
+        Unit
+    }
+    androidx.activity.compose.BackHandler(onBack = onBack)
+
     NoteEditorContent(
         uiState = uiState,
         onTitleChange = { viewModel.updateTitle(it) },
         onContentChange = { viewModel.updateContent(it) },
-        onBack = {
-            viewModel.saveCurrentNote()
-            navController.popBackStack()
-        },
+        onBack = onBack,
         onDelete = {
-            viewModel.deleteAndNavigateBack(noteId) {
+            viewModel.deleteAndNavigateBack(uiState.noteId) {
                 navController.popBackStack()
             }
         },

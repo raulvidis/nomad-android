@@ -175,7 +175,12 @@ private val survivalChecklist = listOf(
 @Composable
 fun EmergencyScreen() {
     var expandedTopic by rememberSaveable { mutableStateOf<String?>(null) }
-    var checkedItems by rememberSaveable { mutableStateOf(survivalChecklist) }
+    // Only the checked item keys are saved (List<String> is Bundle-safe); the
+    // non-Parcelable ChecklistCategory model is rebuilt from them on each recomposition.
+    var checkedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    val checkedItems = survivalChecklist.map { c ->
+        c.copy(items = c.items.map { (label, _) -> label to ("${c.name}|$label" in checkedKeys) })
+    }
 
     Column(
         modifier = Modifier
@@ -223,13 +228,8 @@ fun EmergencyScreen() {
                     category = checklist.name,
                     items = checklist.items,
                     onToggle = { itemIndex ->
-                        checkedItems = checkedItems.map { c ->
-                            if (c.name == checklist.name) {
-                                c.copy(items = c.items.mapIndexed { i, pair ->
-                                    if (i == itemIndex) pair.first to !pair.second else pair
-                                })
-                            } else c
-                        }
+                        val key = "${checklist.name}|${checklist.items[itemIndex].first}"
+                        checkedKeys = if (key in checkedKeys) checkedKeys - key else checkedKeys + key
                     },
                 )
             }

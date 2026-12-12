@@ -1,9 +1,5 @@
 package com.nomad.android.ui.chat
 
-import android.net.Uri
-import android.util.Log
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,12 +39,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
@@ -57,7 +51,6 @@ import com.nomad.android.ui.components.TerminalButton
 import com.nomad.android.ui.components.TerminalButtonSize
 import com.nomad.android.ui.components.TerminalButtonVariant
 import com.nomad.android.ui.components.TerminalDivider
-import com.nomad.android.ui.components.TerminalErrorScreen
 import com.nomad.android.ui.components.TerminalLoadingScreen
 import com.nomad.android.ui.components.TerminalTextField
 import com.nomad.android.ui.theme.TertiaryAmber
@@ -84,12 +77,13 @@ fun ChatScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
+    Column(modifier = Modifier.fillMaxSize()) {
+    uiState.error?.let { err ->
+        ErrorBanner(message = err, onDismiss = { viewModel.clearError() })
+    }
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
     when {
         uiState.isLoading -> TerminalLoadingScreen("ESTABLISHING NEURAL LINK...")
-        uiState.error != null -> TerminalErrorScreen(
-            message = uiState.error ?: "Unknown error",
-            onRetry = { viewModel.loadRecentSessions() },
-        )
         uiState.data.messages.isEmpty() && uiState.data.currentSessionId == null -> {
             SessionListScreen(
                 sessions = uiState.data.sessions,
@@ -101,13 +95,43 @@ fun ChatScreen(
         }
         else -> ChatContent(
             data = uiState.data,
-            onSendMessage = { text, image -> viewModel.sendMessage(text, image) },
+            onSendMessage = { text -> viewModel.sendMessage(text) },
             onNewSession = { viewModel.newSession() },
+            onShowSessions = { viewModel.showSessionList() },
             onCompact = { viewModel.compactContext() },
-            onSetPendingImage = { viewModel.setPendingImage(it) },
             onRemoveFromQueue = { viewModel.removeFromQueue(it) },
             onToggleThinking = { viewModel.toggleThinking(it) },
             onToggleToolResult = { viewModel.toggleToolResult(it) },
+        )
+    }
+    }
+    }
+}
+
+@Composable
+private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SurfaceContainerLow)
+            .border(1.dp, TerminalDanger)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = message,
+            color = TerminalDanger,
+            fontFamily = SpaceGroteskRegular,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = "[X]",
+            color = TerminalDanger,
+            fontFamily = SpaceGroteskBold,
+            fontSize = 12.sp,
+            modifier = Modifier.clickable { onDismiss() },
         )
     }
 }
@@ -216,55 +240,16 @@ private fun SessionListScreen(
 @Composable
 private fun ChatContent(
     data: ChatData,
-    onSendMessage: (String, String?) -> Unit,
+    onSendMessage: (String) -> Unit,
     onNewSession: () -> Unit,
+    onShowSessions: () -> Unit,
     onCompact: () -> Unit,
-    onSetPendingImage: (String?) -> Unit,
     onRemoveFromQueue: (Int) -> Unit,
     onToggleThinking: (Long) -> Unit,
     onToggleToolResult: (Long) -> Unit,
 ) {
-    val context = LocalContext.current
     var inputText by remember { mutableStateOf("") }
     var autoFollowBottom by remember { mutableStateOf(true) }
-    var showAttachmentOptions by remember { mutableStateOf(false) }
-
-    // Camera: create a temp file and get its URI
-    var cameraImageUri by remember { mutableStateOf<Uri?>(null) }
-    var cameraImagePath by remember { mutableStateOf<String?>(null) }
-    var imageError by remember { mutableStateOf<String?>(null) }
-
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            try {
-                val file = File(context.filesDir, "chat_images").apply { mkdirs() }
-                val dest = File(file, "${System.currentTimeMillis()}.jpg")
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
-                } ?: throw IllegalStateException("Cannot open input stream for selected image")
-                if (dest.exists() && dest.length() > 0) {
-                    onSetPendingImage(dest.absolutePath)
-                    imageError = null
-                }
-            } catch (e: Exception) {
-                Log.e("ChatScreen", "Failed to copy selected image", e)
-                imageError = "Failed to attach image"
-            }
-        }
-    }
-
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        if (success && cameraImagePath != null && File(cameraImagePath!!).exists()) {
-            onSetPendingImage(cameraImagePath)
-        } else {
-            cameraImagePath?.let { File(it).delete() }
-            cameraImagePath = null
-        }
-    }
 
     Column(
         modifier = Modifier
@@ -291,6 +276,19 @@ private fun ChatContent(
                 color = PhosphorGreenDim,
                 fontFamily = SpaceGroteskRegular,
                 fontSize = 10.sp,
+                modifier = Modifier.padding(end = 8.dp),
+            )
+            TerminalButton(
+                text = "Sessions",
+                onClick = onShowSessions,
+                size = TerminalButtonSize.SMALL,
+                tintColor = PhosphorGreenDim,
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            TerminalButton(
+                text = "New",
+                onClick = onNewSession,
+                size = TerminalButtonSize.SMALL,
             )
         }
 
@@ -419,16 +417,6 @@ private fun ChatContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            if (queued.imagePath != null) {
-                                AsyncImage(
-                                    model = File(queued.imagePath),
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .size(14.dp)
-                                        .clip(RoundedCornerShape(0.dp)),
-                                    contentScale = ContentScale.Crop,
-                                )
-                            }
                             Text(
                                 text = queued.content.take(30) + if (queued.content.length > 30) "..." else "",
                                 color = TertiaryAmber,
@@ -468,112 +456,6 @@ private fun ChatContent(
                 Spacer(modifier = Modifier.height(4.dp))
             }
 
-            // Pending image preview
-            if (data.pendingImagePath != null) {
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box {
-                        AsyncImage(
-                            model = File(data.pendingImagePath),
-                            contentDescription = "Attached image",
-                            modifier = Modifier
-                                .size(56.dp)
-                                .border(1.dp, PhosphorGreen)
-                                .clip(RoundedCornerShape(0.dp)),
-                            contentScale = ContentScale.Crop,
-                        )
-                        // X button overlay
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(18.dp)
-                                .background(BackgroundDark.copy(alpha = 0.8f))
-                                .border(1.dp, TerminalDanger)
-                                .clickable { onSetPendingImage(null) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "X",
-                                color = TerminalDanger,
-                                fontSize = 9.sp,
-                                    fontFamily = SpaceGroteskBold,
-                            )
-                        }
-                    }
-                    Text(
-                        text = "IMAGE ATTACHED",
-                        color = PhosphorGreenDim,
-                                    fontFamily = SpaceGroteskRegular,
-                        fontSize = 10.sp,
-                    )
-                }
-            }
-
-            if (imageError != null) {
-                Text(
-                    text = imageError!!,
-                    color = TerminalDanger,
-                    fontFamily = SpaceGroteskRegular,
-                    fontSize = 10.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-                )
-            }
-
-            // Attachment options popup
-            if (showAttachmentOptions) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    TerminalButton(
-                        text = "GALLERY",
-                        onClick = {
-                            showAttachmentOptions = false
-                            galleryLauncher.launch(
-                                androidx.activity.result.PickVisualMediaRequest(
-                                    ActivityResultContracts.PickVisualMedia.ImageOnly
-                                )
-                            )
-                        },
-                        size = TerminalButtonSize.SMALL,
-                    )
-                    TerminalButton(
-                        text = "CAMERA",
-                        onClick = {
-                            showAttachmentOptions = false
-                            try {
-                                val imageDir = File(context.filesDir, "chat_images").apply { mkdirs() }
-                                val imageFile = File(imageDir, "${System.currentTimeMillis()}.jpg")
-                                cameraImagePath = imageFile.absolutePath
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    imageFile
-                                )
-                                cameraImageUri = uri
-                                cameraLauncher.launch(uri)
-                            } catch (e: Exception) {
-                                Log.e("ChatScreen", "Failed to prepare camera image", e)
-                                cameraImagePath = null
-                                cameraImageUri = null
-                            }
-                        },
-                        size = TerminalButtonSize.SMALL,
-                    )
-                    TerminalButton(
-                        text = "CANCEL",
-                        onClick = { showAttachmentOptions = false },
-                        size = TerminalButtonSize.SMALL,
-                        variant = TerminalButtonVariant.DANGER,
-                    )
-                }
-            }
 
             // Input row
             Row(
@@ -582,24 +464,6 @@ private fun ChatContent(
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Attachment button
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .border(2.dp, PhosphorGreenDim, RoundedCornerShape(0.dp))
-                        .background(SurfaceContainerLow, RoundedCornerShape(0.dp))
-                        .clickable { showAttachmentOptions = !showAttachmentOptions },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "+",
-                        color = PhosphorGreen,
-                        fontFamily = SpaceGroteskBold,
-                        fontSize = 16.sp,
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
 
                 TerminalTextField(
                     value = inputText,
@@ -614,13 +478,13 @@ private fun ChatContent(
                 TerminalButton(
                     text = if (data.isStreaming) "Queue" else "Send",
                     onClick = {
-                        if (inputText.isNotBlank() || data.pendingImagePath != null) {
+                        if (inputText.isNotBlank()) {
                             autoFollowBottom = true
-                            onSendMessage(inputText, null)
+                            onSendMessage(inputText)
                             inputText = ""
                         }
                     },
-                    enabled = inputText.isNotBlank() || data.pendingImagePath != null,
+                    enabled = inputText.isNotBlank(),
                 )
             }
 
