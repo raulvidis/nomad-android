@@ -7,7 +7,12 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Handler
 import android.os.Looper
+import android.Manifest
+import android.content.pm.PackageManager
 import android.util.Log
+import androidx.core.content.ContextCompat
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -59,6 +64,8 @@ class LocationTrackerService(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var oneShotPlayServicesCallback: LocationCallback? = null
     private var oneShotFallbackListener: LocationListener? = null
+    private var oneShotPlayServicesTimeout: Runnable? = null
+    private var oneShotFallbackTimeout: Runnable? = null
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -72,42 +79,84 @@ class LocationTrackerService(
     }
 
     init {
+        fallbackLocationManager =
+            context.getSystemService(android.content.Context.LOCATION_SERVICE) as? LocationManager
         try {
-            fusedClient = LocationServices.getFusedLocationProviderClient(context)
+            val available = GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+            if (available) {
+                fusedClient = LocationServices.getFusedLocationProviderClient(context)
+            } else {
+                useFallback = true
+            }
         } catch (e: Exception) {
             useFallback = true
-            fallbackLocationManager =
-                context.getSystemService(android.content.Context.LOCATION_SERVICE) as? LocationManager
         }
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun switchToFallback() {
+        useFallback = true
+        if (_isTracking.value) startFallbackTracking()
     }
 
     @SuppressLint("MissingPermission")
     fun startTracking() {
         if (_isTracking.value) return
+        if (!hasLocationPermission()) {
+            Log.w(TAG, "Location permission not granted; not tracking")
+            return
+        }
         _isTracking.value = true
-
-        if (!useFallback) {
-            fusedClient?.let { client ->
+        try {
+            if (!useFallback && fusedClient != null) {
                 val request = LocationRequest.Builder(
                     Priority.PRIORITY_BALANCED_POWER_ACCURACY,
                     TimeUnit.SECONDS.toMillis(60)
                 ).build()
 
-                client.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+                fusedClient!!.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+                    .addOnFailureListener { e ->
+                        Log.w(TAG, "Play Services updates failed; using LocationManager", e)
+                        switchToFallback()
+                    }
+            } else {
+                startFallbackTracking()
             }
-        } else {
-            startFallbackTracking()
+            LocationForegroundService.start(context)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Location permission revoked", e)
+            _isTracking.value = false
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to start tracking", e)
+            _isTracking.value = false
         }
     }
 
     fun stopTracking() {
         _isTracking.value = false
+        try {
+            LocationForegroundService.stop(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to stop foreground service", e)
+        }
         fusedClient?.removeLocationUpdates(locationCallback)
         stopFallbackTracking()
     }
 
     @SuppressLint("MissingPermission")
     fun requestSingleUpdate() {
+        if (!hasLocationPermission()) {
+            Log.w(TAG, "Location permission not granted; ignoring single update")
+            return
+        }
+        // Clean up any previous one-shot so repeated calls don't leak.
+        cancelOneShots()
         if (!useFallback) {
             fusedClient?.let { client ->
                 val request = LocationRequest.Builder(
@@ -121,25 +170,50 @@ class LocationTrackerService(
                             _currentLocation.value = location
                         }
                         client.removeLocationUpdates(this)
-                        mainHandler.removeCallbacksAndMessages(null)
-                        oneShotPlayServicesCallback = null
+                        oneShotPlayServicesTimeout?.let { mainHandler.removeCallbacks(it) }
+                        oneShotPlayServicesTimeout = null
+                        if (oneShotPlayServicesCallback === this) oneShotPlayServicesCallback = null
                     }
                 }
                 oneShotPlayServicesCallback = callback
-                client.requestLocationUpdates(request, callback, Looper.getMainLooper())
+                try {
+                    client.requestLocationUpdates(request, callback, Looper.getMainLooper())
+                        .addOnFailureListener {
+                            oneShotPlayServicesCallback = null
+                            useFallback = true
+                            requestFallbackSingleUpdate()
+                        }
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "Single update denied", e)
+                    oneShotPlayServicesCallback = null
+                    return
+                }
 
                 // Force-unregister if no fix arrives within 20 seconds.
-                // Without this, the callback leaks until process death.
-                mainHandler.postDelayed({
-                    oneShotPlayServicesCallback?.let { cb ->
-                        client.removeLocationUpdates(cb)
+                val timeout = Runnable {
+                    if (oneShotPlayServicesCallback === callback) {
+                        client.removeLocationUpdates(callback)
                         oneShotPlayServicesCallback = null
                     }
-                }, TimeUnit.SECONDS.toMillis(20))
+                    oneShotPlayServicesTimeout = null
+                }
+                oneShotPlayServicesTimeout = timeout
+                mainHandler.postDelayed(timeout, TimeUnit.SECONDS.toMillis(20))
             }
         } else {
             requestFallbackSingleUpdate()
         }
+    }
+
+    private fun cancelOneShots() {
+        oneShotPlayServicesTimeout?.let { mainHandler.removeCallbacks(it) }
+        oneShotPlayServicesTimeout = null
+        oneShotPlayServicesCallback?.let { fusedClient?.removeLocationUpdates(it) }
+        oneShotPlayServicesCallback = null
+        oneShotFallbackTimeout?.let { mainHandler.removeCallbacks(it) }
+        oneShotFallbackTimeout = null
+        oneShotFallbackListener?.let { fallbackLocationManager?.removeUpdates(it) }
+        oneShotFallbackListener = null
     }
 
     private fun saveSnapshot(location: Location, isTracking: Boolean) {
@@ -157,6 +231,8 @@ class LocationTrackerService(
             scope.launch(Dispatchers.IO) {
                 try {
                     db.saveSnapshot(snapshot)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e("LocationTracker", "Failed to save location snapshot", e)
                 }
@@ -191,6 +267,9 @@ class LocationTrackerService(
                     listener,
                     Looper.getMainLooper()
                 )
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Fallback location permission denied", e)
+                _isTracking.value = false
             } catch (e: Exception) {
                 Log.w(TAG, "Fallback location updates request failed", e)
             }
@@ -224,8 +303,9 @@ class LocationTrackerService(
                     override fun onLocationChanged(location: Location) {
                         _currentLocation.value = location
                         lm.removeUpdates(this)
-                        oneShotFallbackListener = null
-                        mainHandler.removeCallbacksAndMessages(null)
+                        if (oneShotFallbackListener === this) oneShotFallbackListener = null
+                        oneShotFallbackTimeout?.let { mainHandler.removeCallbacks(it) }
+                        oneShotFallbackTimeout = null
                     }
                 }
                 oneShotFallbackListener = oneShot
@@ -238,12 +318,15 @@ class LocationTrackerService(
                 )
                 // Force-unregister if no fix arrives within 20 seconds.
                 // Without this, the listener leaks until process death.
-                mainHandler.postDelayed({
-                    oneShotFallbackListener?.let { listener ->
-                        lm.removeUpdates(listener)
+                val timeout = Runnable {
+                    if (oneShotFallbackListener === oneShot) {
+                        lm.removeUpdates(oneShot)
                         oneShotFallbackListener = null
                     }
-                }, TimeUnit.SECONDS.toMillis(20))
+                    oneShotFallbackTimeout = null
+                }
+                oneShotFallbackTimeout = timeout
+                mainHandler.postDelayed(timeout, TimeUnit.SECONDS.toMillis(20))
             } catch (e: Exception) {
                 Log.w(TAG, "Fallback single location request failed", e)
             }
@@ -259,11 +342,7 @@ class LocationTrackerService(
         stopTracking()
         // Clean up any pending one-shot timeouts and force-unregister leaked
         // callbacks so they don't outlive the tracker.
-        mainHandler.removeCallbacksAndMessages(null)
-        oneShotPlayServicesCallback?.let { fusedClient?.removeLocationUpdates(it) }
-        oneShotPlayServicesCallback = null
-        oneShotFallbackListener?.let { fallbackLocationManager?.removeUpdates(it) }
-        oneShotFallbackListener = null
+        cancelOneShots()
     }
 
     companion object {

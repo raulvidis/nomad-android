@@ -3,6 +3,12 @@ package com.nomad.android.data.repository
 import com.nomad.android.data.local.entity.NoteEntity
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.mockito.kotlin.any
+import org.mockito.kotlin.mock
+import org.mockito.kotlin.verify
+import org.mockito.kotlin.whenever
 
 class NoteRepositoryTest {
 
@@ -31,5 +37,13 @@ class NoteRepositoryTest {
             updatedAt = 1000L
         )
         assertEquals(0L, entity.id)
+    }
+
+    @Test
+    fun `searchNotes escapes LIKE wildcards`() = runTest {
+        val dao: com.nomad.android.data.local.dao.NoteDao = mock()
+        whenever(dao.search(any())).thenReturn(kotlinx.coroutines.flow.flowOf(emptyList()))
+        NoteRepository(dao).searchNotes("50%_a\\b").first()
+        verify(dao).search("50\\%\\_a\\\\b")
     }
 }

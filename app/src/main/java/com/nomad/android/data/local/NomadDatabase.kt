@@ -142,7 +142,9 @@ abstract class NomadDatabase : RoomDatabase() {
                 db.execSQL(
                     """
                     INSERT INTO location_snapshots_new (id, latitude, longitude, altitude, accuracy, timestamp, isTracking, routeId)
-                    SELECT id, latitude, longitude, altitude, accuracy, timestamp, isTracking, routeId FROM location_snapshots
+                    SELECT id, latitude, longitude, altitude, accuracy, timestamp, isTracking,
+                           CASE WHEN routeId IN (SELECT id FROM track_routes) THEN routeId ELSE NULL END
+                    FROM location_snapshots
                     """.trimIndent()
                 )
                 db.execSQL("DROP TABLE location_snapshots")

@@ -66,14 +66,12 @@ class LocationRepository(
                 createdAt = System.currentTimeMillis(),
                 isActive = true
             )
+            // Insert the route first so snapshots referencing it never violate the FK.
+            trackRouteDao.insert(route)
             trackerService.activeRouteId = routeId
-            try {
-                trackRouteDao.insert(route)
-            } catch (e: Exception) {
-                trackerService.activeRouteId = null
-                throw e
-            }
             Result.success(routeId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.error("Failed to begin route", e)
         }
@@ -82,6 +80,8 @@ class LocationRepository(
     suspend fun endRoute(): Result<Unit> {
         return Result.runCatching {
             val routeId = trackerService.activeRouteId ?: return@runCatching
+            // Stop new snapshots from being tagged with this route before finalizing.
+            trackerService.activeRouteId = null
             val location = trackerService.currentLocation.value
             val points = snapshotDao.getByRouteId(routeId)
             val count = points.size
@@ -99,7 +99,6 @@ class LocationRepository(
                 pointCount = count,
                 totalDistanceMeters = totalDist
             )
-            trackerService.activeRouteId = null
         }
     }
 
@@ -123,6 +122,7 @@ class LocationRepository(
 
     suspend fun saveCurrentLocation(name: String, notes: String): Result<Unit> {
         return try {
+            if (name.isBlank()) return Result.error("Name must not be blank")
             val location = trackerService.currentLocation.value
                 ?: return Result.error("No current location available")
             val point = LocationSavedPointEntity(
@@ -136,6 +136,8 @@ class LocationRepository(
             )
             savedPointDao.insert(point)
             Result.success(Unit)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.error("Failed to save location", e)
         }
@@ -147,6 +149,7 @@ class LocationRepository(
 
     suspend fun cleanOldSnapshots(daysOld: Int = 30): Result<Unit> {
         return Result.runCatching {
+            require(daysOld >= 0) { "daysOld must be >= 0" }
             val cutoff = System.currentTimeMillis() - (daysOld.toLong() * 24 * 60 * 60 * 1000)
             snapshotDao.deleteOlderThan(cutoff)
         }
@@ -163,6 +166,6 @@ class LocationRepository(
         val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
             Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) *
             Math.sin(dLon / 2) * Math.sin(dLon / 2)
-        return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+        return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt((1.0 - a).coerceAtLeast(0.0)))
     }
 }

@@ -170,4 +170,9 @@ class ResultTest {
         assertEquals(2, successes.size)
         assertEquals(1, errors.size)
     }
+
+    @Test(expected = kotlinx.coroutines.CancellationException::class)
+    fun `runCatching rethrows CancellationException`() = runTest {
+        Result.runCatching { throw kotlinx.coroutines.CancellationException("x") }
+    }
 }
