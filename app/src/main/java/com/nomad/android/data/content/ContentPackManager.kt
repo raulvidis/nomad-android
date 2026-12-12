@@ -1,13 +1,22 @@
 package com.nomad.android.data.content
 
 import android.content.Context
+import android.os.StatFs
 import android.util.Log
 import com.nomad.android.DownloadService
 import com.nomad.android.data.ai.LlamaCppEngine
 import com.nomad.android.data.local.dao.ContentPackDao
 import com.nomad.android.data.local.entity.ContentPackEntity
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -32,7 +42,7 @@ data class ContentPack(
     val downloadUrl: String? = null
 )
 
-enum class PackStatus { AVAILABLE, DOWNLOADING, DOWNLOADED, ERROR }
+enum class PackStatus { AVAILABLE, DOWNLOADING, DOWNLOADED, ERROR, COMING_SOON }
 
 class ContentPackManager(
     private val context: Context,
@@ -68,7 +78,7 @@ class ContentPackManager(
                 }
                 else -> downloadedContentIds.contains(pack.id)
             }
-            pack.copy(status = if (isDownloaded) PackStatus.DOWNLOADED else pack.status)
+            pack.copy(status = if (isDownloaded && pack.status != PackStatus.COMING_SOON) PackStatus.DOWNLOADED else pack.status)
         }
         emit(packs)
     }.flowOn(Dispatchers.IO)
@@ -89,11 +99,11 @@ class ContentPackManager(
         return listOf(
             ContentPack("essentials", "Essentials Pack", "survival", 524288000L, "First aid, survival guides, SOS protocols", PackStatus.DOWNLOADED),
         ) + modelPacks + listOf(
-            ContentPack("wiki_mini", "Wikipedia Mini", "wikipedia", 2147483648L, "Top 10,000 articles (no images)", PackStatus.AVAILABLE),
-            ContentPack("wiki_full", "Wikipedia Full", "wikipedia", 32212254720L, "All articles (no images)", PackStatus.AVAILABLE),
-            ContentPack("map_region", "Map - Region", "maps", 1073741824L, "Single region offline map", PackStatus.AVAILABLE),
-            ContentPack("map_world", "Map - World", "maps", 128849018880L, "Global basemap + POIs", PackStatus.AVAILABLE),
-            ContentPack("books", "Classic Books Pack", "books", 2147483648L, "Project Gutenberg top 1000", PackStatus.AVAILABLE),
+            ContentPack("wiki_mini", "Wikipedia Mini", "wikipedia", 2147483648L, "Top 10,000 articles (no images)", PackStatus.COMING_SOON),
+            ContentPack("wiki_full", "Wikipedia Full", "wikipedia", 32212254720L, "All articles (no images)", PackStatus.COMING_SOON),
+            ContentPack("map_region", "Map - Region", "maps", 1073741824L, "Single region offline map", PackStatus.COMING_SOON),
+            ContentPack("map_world", "Map - World", "maps", 128849018880L, "Global basemap + POIs", PackStatus.COMING_SOON),
+            ContentPack("books", "Classic Books Pack", "books", 2147483648L, "Project Gutenberg top 1000", PackStatus.COMING_SOON),
         )
     }
 
@@ -113,56 +123,55 @@ class ContentPackManager(
     }
 
     fun downloadPack(packId: String): Flow<Float> = flow {
-        _activeDownloads.update { it + (packId to 0f) }
-        emit(0f)
+        // --- Validate everything BEFORE registering or starting the foreground service ---
+        if (packId.isBlank() || sanitizePath(packId) == null) {
+            throw IllegalArgumentException("Invalid pack id: $packId")
+        }
+        val pack = getBundledPacks().find { it.id == packId }
+            ?: throw IllegalArgumentException("Unknown pack: $packId")
+        if (pack.status == PackStatus.COMING_SOON) {
+            throw IllegalStateException("Pack is coming soon and cannot be downloaded: $packId")
+        }
+        val url = pack.downloadUrl
+        if (url == null || url.toHttpUrlOrNull()?.isHttps != true) {
+            throw IllegalArgumentException("Download URL must be a valid HTTPS URL for pack: $packId")
+        }
+        val variant = getModelVariantForPack(packId)
+            ?: throw IllegalArgumentException("Unknown model variant for pack: $packId")
+        val destFile = File(modelsDir, variant.fileName)
+        if (destFile.exists() && destFile.length() > 1_000_000) {
+            emit(1f)
+            return@flow
+        }
 
-        val hasOtherDownloads = _activeDownloads.value.size > 1
-        if (!hasOtherDownloads) {
-            DownloadService.start(context)
+        // Atomic check-and-register (no TOCTOU between contains/put/size).
+        var alreadyActive = false
+        var wasIdle = false
+        _activeDownloads.update { current ->
+            alreadyActive = packId in current
+            wasIdle = current.isEmpty()
+            if (alreadyActive) current else current + (packId to 0f)
+        }
+        if (alreadyActive) {
+            throw IllegalStateException("Pack is already downloading: $packId")
+        }
+
+        if (wasIdle) {
+            try {
+                DownloadService.start(context)
+            } catch (e: Exception) {
+                // e.g. ForegroundServiceStartNotAllowedException (API 31+): continue without service
+                Log.w(TAG, "Could not start download service", e)
+            }
         }
 
         try {
-            val pack = getBundledPacks().find { it.id == packId }
-                ?: throw IllegalArgumentException("Unknown pack: $packId")
-
-            if (pack.type == "ai_model" && pack.downloadUrl != null) {
-                // Real download from HuggingFace
-                val variant = getModelVariantForPack(packId)
-                    ?: throw IllegalArgumentException("Unknown model variant for pack: $packId")
-                val destFile = File(modelsDir, variant.fileName)
-
-                if (destFile.exists() && destFile.length() > 1_000_000) {
-                    emit(1f)
-                } else {
-                    downloadFile(pack.downloadUrl, destFile) { progress ->
-                        _activeDownloads.update { it + (packId to progress) }
-                        emit(progress)
-                    }
-                }
-            } else {
-                // Simulated download for non-AI packs (no real CDN yet)
-                val destFile = sanitizePath(packId)
-                    ?: throw IllegalArgumentException("Invalid pack path: $packId")
-                if (destFile.exists()) {
-                    emit(1f)
-                    return@flow
-                }
-                val steps = 25
-                val delayPerStep = when {
-                    pack.sizeBytes > 10_000_000_000L -> 300L
-                    pack.sizeBytes > 1_000_000_000L -> 200L
-                    else -> 120L
-                }
-                for (i in 1..steps) {
-                    delay(delayPerStep)
-                    val progress = i.toFloat() / steps
-                    _activeDownloads.update { it + (packId to progress) }
-                    emit(progress)
-                }
-                destFile.writeText("{\"id\":\"${pack.id}\",\"downloadedAt\":${System.currentTimeMillis()}}")
+            emit(0f)
+            downloadFile(url, destFile) { progress ->
+                _activeDownloads.update { it + (packId to progress) }
+                emit(progress)
             }
 
-            // Persist to Room
             contentPackDao.insert(
                 ContentPackEntity(
                     id = pack.id,
@@ -175,22 +184,26 @@ class ContentPackManager(
                     description = pack.description
                 )
             )
-
             emit(1f)
         } finally {
-            _activeDownloads.update { it - packId }
-            if (_activeDownloads.value.isEmpty()) {
-                DownloadService.stop(context)
+            var nowIdle = false
+            _activeDownloads.update { current ->
+                val next = current - packId
+                nowIdle = next.isEmpty()
+                next
+            }
+            if (nowIdle) {
+                try { DownloadService.stop(context) } catch (e: Exception) { Log.w(TAG, "stop service failed", e) }
             }
         }
     }.flowOn(Dispatchers.IO)
 
-    private suspend fun downloadFile(
+    internal suspend fun downloadFile(
         url: String,
         destFile: File,
         onProgress: suspend (Float) -> Unit
     ) {
-        if (!url.startsWith("https://")) {
+        if (url.toHttpUrlOrNull()?.isHttps != true) {
             throw IllegalArgumentException("Download URL must use HTTPS: $url")
         }
         val tmpFile = File(destFile.parentFile, "${destFile.name}.tmp")
@@ -202,41 +215,72 @@ class ContentPackManager(
                 .header("User-Agent", "NOMAD-Android/1.0")
                 .build()
 
-            val response = okHttpClient.newCall(request).execute()
-            response.use { resp ->
-                if (!resp.isSuccessful) {
-                    throw RuntimeException("Download failed: HTTP ${resp.code}")
-                }
+            val call = okHttpClient.newCall(request)
+            val response = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) cont.resume(response) else response.close()
+                    }
+                })
+            }
+            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw RuntimeException("Download failed: HTTP ${resp.code}")
+                    }
 
-                val body = resp.body ?: throw RuntimeException("Empty response body")
-                val totalBytes = body.contentLength()
-                var downloadedBytes = 0L
+                    val body = resp.body ?: throw RuntimeException("Empty response body")
+                    val totalBytes = body.contentLength()
 
-                body.byteStream().use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buffer = ByteArray(65536)
-                        var bytesRead: Int
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
-                            downloadedBytes += bytesRead
-                            if (totalBytes > 0) {
-                                onProgress(downloadedBytes.toFloat() / totalBytes.toFloat())
+                    // Free-space check before writing anything
+                    if (totalBytes > 0) {
+                        val free = StatFs((destFile.parentFile ?: destFile).path).availableBytes
+                        if (free < totalBytes + MIN_FREE_MARGIN_BYTES) {
+                            throw IOException("Not enough free storage: need $totalBytes bytes, have $free")
+                        }
+                    }
+
+                    var downloadedBytes = 0L
+                    var lastEmitted = -1f
+                    var lastEmitTime = 0L
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(65536)
+                            var bytesRead: Int
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                currentCoroutineContext().ensureActive()
+                                output.write(buffer, 0, bytesRead)
+                                downloadedBytes += bytesRead
+                                if (totalBytes > 0) {
+                                    val progress = downloadedBytes.toFloat() / totalBytes.toFloat()
+                                    val now = System.currentTimeMillis()
+                                    if (progress - lastEmitted >= 0.01f || now - lastEmitTime >= 500L) {
+                                        lastEmitted = progress
+                                        lastEmitTime = now
+                                        onProgress(progress)
+                                    }
+                                }
                             }
                         }
                     }
+
+                    if (totalBytes > 0 && downloadedBytes != totalBytes) {
+                        throw IOException("Incomplete download: $downloadedBytes of $totalBytes bytes")
+                    }
                 }
+            } finally {
+                handle?.dispose()
             }
 
-            // Validate the downloaded file is not an HTML error page
-            if (tmpFile.length() < 1_000_000) {
-                val header = ByteArray(100)
-                FileInputStream(tmpFile).use { it.read(header) }
-                val headerStr = header.toString(Charsets.UTF_8)
-                if (headerStr.contains("<html", ignoreCase = true) || headerStr.contains("<!DOCTYPE", ignoreCase = true)) {
-                    tmpFile.delete()
-                    throw RuntimeException("Download returned an HTML error page instead of the model file")
-                }
-            }
+            validateDownloadedFile(tmpFile, destFile.name)
 
             // Atomic rename
             if (!tmpFile.renameTo(destFile)) {
@@ -244,9 +288,26 @@ class ContentPackManager(
             }
             Log.i(TAG, "Download complete: ${destFile.name} (${destFile.length()} bytes)")
 
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             tmpFile.delete()
             throw e
+        }
+    }
+
+    private fun validateDownloadedFile(tmpFile: File, finalName: String) {
+        val header = ByteArray(100)
+        val read = FileInputStream(tmpFile).use { it.read(header) }
+        if (finalName.endsWith(".gguf", ignoreCase = true)) {
+            if (read < 4 || header[0] != 'G'.code.toByte() || header[1] != 'G'.code.toByte() ||
+                header[2] != 'U'.code.toByte() || header[3] != 'F'.code.toByte()
+            ) {
+                throw IOException("Downloaded file is not a valid GGUF model (bad magic header)")
+            }
+        } else if (tmpFile.length() < 1_000_000) {
+            val headerStr = header.toString(Charsets.UTF_8)
+            if (headerStr.contains("<html", ignoreCase = true) || headerStr.contains("<!DOCTYPE", ignoreCase = true)) {
+                throw IOException("Download returned an HTML error page")
+            }
         }
     }
 
@@ -257,7 +318,7 @@ class ContentPackManager(
     private fun sanitizePath(name: String): File? {
         return try {
             val resolved = File(downloadDir, name).canonicalFile
-            if (resolved.path.startsWith(downloadDir.canonicalPath + File.separator) || resolved == downloadDir.canonicalFile) {
+            if (resolved.path.startsWith(downloadDir.canonicalPath + File.separator)) {
                 resolved
             } else {
                 Log.w(TAG, "Path traversal attempt blocked: $name")
@@ -331,5 +392,6 @@ class ContentPackManager(
 
     companion object {
         private const val TAG = "ContentPackManager"
+        private const val MIN_FREE_MARGIN_BYTES = 50L * 1024 * 1024
     }
 }

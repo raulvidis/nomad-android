@@ -1,13 +1,25 @@
 package com.nomad.android.data.maps
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
@@ -39,40 +51,49 @@ data class DownloadProgress(
 class OfflineTileManager(
     private val tilesDir: File,
     private val tileCalculator: TileCalculator = TileCalculator,
-    private val httpClient: OkHttpClient = OkHttpClient()
+    private val httpClient: OkHttpClient = OkHttpClient(),
+    /** Tile server URL template with {z}/{x}/{y}. Must be HTTPS. Respect the server's usage policy. */
+    private val tileUrlTemplate: String = DEFAULT_TILE_URL_TEMPLATE,
+    private val userAgent: String = DEFAULT_USER_AGENT,
+    /** Minimum delay between tile requests (rate limit). */
+    private val requestDelayMs: Long = DEFAULT_REQUEST_DELAY_MS,
+    private val maxRetries: Int = MAX_RETRIES
 ) {
     private val lock = ReentrantLock()
     private val pinnedDatabases = mutableSetOf<String>()
-    private val databases = object : LinkedHashMap<String, MBTilesDatabase>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MBTilesDatabase>?): Boolean {
-            if (size > MAX_OPEN_DATABASES) {
-                val key = eldest?.key
-                if (key != null && pinnedDatabases.contains(key)) {
-                    // This handle is in active use (e.g. a running region
-                    // download). Keep it open so its tiles aren't silently
-                    // dropped by eviction mid-operation. The map may briefly
-                    // exceed MAX_OPEN_DATABASES, bounded by the number of
-                    // pinned handles.
-                    return false
-                }
-                eldest?.value?.close()
-                return true
-            }
-            return false
+    // Access-order LRU. Eviction is done manually in evictIfNeeded() (caller holds
+    // [lock]) so that a pinned eldest entry never blocks eviction of other handles.
+    private val databases = LinkedHashMap<String, MBTilesDatabase>(8, 0.75f, true)
+
+    private fun evictIfNeeded() {
+        if (databases.size <= MAX_OPEN_DATABASES) return
+        val it = databases.entries.iterator()
+        while (databases.size > MAX_OPEN_DATABASES && it.hasNext()) {
+            val e = it.next()
+            if (e.key in pinnedDatabases) continue
+            e.value.close()
+            it.remove()
         }
     }
 
-    // In-memory index mapping tile keys ("z/x/y") to their region ID.
-    // Populated during downloadRegion() and cleared on deleteRegion()/closeAll().
+    private fun isValidRegionId(id: String) = REGION_ID_REGEX.matches(id)
+
+    // Bounded access-order LRU index mapping tile keys ("z/x/y") to their region ID.
+    // Populated during downloadRegion() / getTile() and cleared on deleteRegion()/closeAll().
     // Eliminates the linear scan of up to MAX_OPEN_DATABASES databases on every
-    // getTile() call — the hot path becomes O(1) index lookup + one DB query.
-    private val tileRegionIndex = HashMap<String, String>()
+    // getTile() call while bounding memory usage.
+    private val tileRegionIndex = object : LinkedHashMap<String, String>(1024, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_TILE_INDEX_ENTRIES
+        }
+    }
 
     init {
         tilesDir.mkdirs()
     }
 
     private fun getOrOpenDatabase(regionId: String): MBTilesDatabase? {
+        if (!isValidRegionId(regionId)) return null
         return lock.withLock {
             databases[regionId] ?: run {
                 val dbFile = File(tilesDir, "$regionId.mbtiles")
@@ -82,6 +103,7 @@ class OfflineTileManager(
                     val newDb = MBTilesDatabase(dbFile.absolutePath)
                     newDb.open()
                     databases[regionId] = newDb
+                    evictIfNeeded()
                     newDb
                 }
             }
@@ -107,7 +129,7 @@ class OfflineTileManager(
         db.setMetadata("maxzoom", maxZoom.toString())
         db.setMetadata("id", id)
         db.setMetadata("created", System.currentTimeMillis().toString())
-        lock.withLock { databases[id] = db }
+        lock.withLock { databases[id] = db; evictIfNeeded() }
         return id
     }
 
@@ -126,77 +148,86 @@ class OfflineTileManager(
             return@flow
         }
 
-        // Pin this handle so the access-order LRU cannot evict (and close) it
-        // while tiles are streaming in. Without this, opening other region
-        // databases (e.g. via getDownloadedRegions) can close() this handle
-        // mid-download, after which insertTile() is a silent no-op and the
-        // region reports 'complete' with missing tiles.
         lock.withLock { pinnedDatabases.add(regionId) }
-        var txActive = false
         try {
-            val tiles = tileCalculator.getTilesForBounds(north, south, east, west, minZoom, maxZoom)
-            val total = tiles.size
+            val total: Long
+            val tiles: Sequence<TileCalculator.TileCoord>
+            try {
+                total = tileCalculator.countTiles(north, south, east, west, minZoom, maxZoom)
+                if (total > TileCalculator.MAX_TILES_PER_REGION) {
+                    emit(DownloadProgress(0, 0, 0, 0, false, "Region too large: $total tiles (max ${TileCalculator.MAX_TILES_PER_REGION})"))
+                    return@flow
+                }
+                tiles = tileCalculator.getTilesForBounds(north, south, east, west, minZoom, maxZoom)
+            } catch (e: IllegalArgumentException) {
+                emit(DownloadProgress(0, 0, 0, 0, false, e.message ?: "Invalid region"))
+                return@flow
+            }
+            if (!tileUrlTemplate.startsWith("https://")) {
+                emit(DownloadProgress(0, 0, 0, 0, false, "Tile server URL must use HTTPS"))
+                return@flow
+            }
+            val totalInt = total.toInt()
             var downloaded = 0
             var bytesDownloaded = 0L
             var failed = 0
+            val estimated = tileCalculator.estimateSizeBytes(total)
 
-            emit(DownloadProgress(0, total, 0, tileCalculator.estimateSizeBytes(total), false))
+            emit(DownloadProgress(0, totalInt, 0, estimated, false))
 
-            // Batch tile inserts in explicit transactions to avoid one fsync
-            // per INSERT (10k tiles = 10k fsyncs otherwise). Commit every
-            // BATCH_SIZE tiles to balance throughput and crash recovery.
-            val batchSize = 500
-            var batchCount = 0
-            db.beginTransaction()
-            txActive = true
+            // Batched inserts: each flush is one self-contained transaction inside
+            // MBTilesDatabase (SQLite transactions are thread-bound; coroutines may hop threads).
+            val pending = ArrayList<Pair<TileCalculator.TileCoord, ByteArray>>()
+            fun flush() {
+                if (pending.isEmpty()) return
+                db.insertTiles(pending)
+                lock.withLock { pending.forEach { (c, _) -> tileRegionIndex["${c.z}/${c.x}/${c.y}"] = regionId } }
+                pending.clear()
+            }
+            var rateLimitedUntilFail = 0
 
             for (tile in tiles) {
-                val existing = db.getTile(tile.z, tile.x, tile.y)
-                if (existing != null) {
+                currentCoroutineContext().ensureActive()
+                val existingSize = db.getTileSize(tile.z, tile.x, tile.y)
+                if (existingSize != null) {
                     downloaded++
-                    bytesDownloaded += existing.size
-                    emit(DownloadProgress(downloaded, total, bytesDownloaded, tileCalculator.estimateSizeBytes(total), false))
+                    bytesDownloaded += existingSize
+                    if (downloaded % 25 == 0) emit(DownloadProgress(downloaded, totalInt, bytesDownloaded, estimated, false))
                     continue
                 }
 
                 try {
-                    val url = tileCalculator.tileUrl(tile.x, tile.y, tile.z)
-                    val request = Request.Builder().url(url)
-                        .header("User-Agent", "NOMAD-Android/1.0")
-                        .build()
-                    val response = httpClient.newCall(request).execute()
-                    response.use {
-                        val body = it.body?.bytes()
-                        if (it.isSuccessful && body != null) {
-                            db.insertTile(tile.z, tile.x, tile.y, body)
-                            lock.withLock { tileRegionIndex["${tile.z}/${tile.x}/${tile.y}"] = regionId }
-                            bytesDownloaded += body.size
-                            downloaded++
-                        } else {
-                            failed++
-                        }
+                    val bytes = fetchTile(tile)
+                    if (bytes != null) {
+                        pending.add(tile to bytes)
+                        bytesDownloaded += bytes.size
+                        downloaded++
+                        rateLimitedUntilFail = 0
+                    } else {
+                        failed++
+                        rateLimitedUntilFail++
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     failed++
+                    rateLimitedUntilFail++
                     Log.w(TAG, "Failed to download tile ${tile.z}/${tile.x}/${tile.y}", e)
                 }
 
-                // Periodic commit: flush the current batch and start a new one.
-                batchCount++
-                if (batchCount >= batchSize) {
-                    db.setTransactionSuccessful()
-                    db.endTransaction()
-                    db.beginTransaction()
-                    batchCount = 0
-                }
+                if (pending.size >= BATCH_SIZE) flush()
+                emit(DownloadProgress(downloaded, totalInt, bytesDownloaded, estimated, false))
 
-                emit(DownloadProgress(downloaded, total, bytesDownloaded, tileCalculator.estimateSizeBytes(total), false))
+                if (rateLimitedUntilFail >= MAX_CONSECUTIVE_FAILURES) {
+                    flush()
+                    emit(DownloadProgress(downloaded, totalInt, bytesDownloaded, bytesDownloaded, true,
+                        "Aborted: server refusing requests ($failed tiles failed)"))
+                    return@flow
+                }
+                if (requestDelayMs > 0) delay(requestDelayMs)
             }
 
-            // Commit the final partial batch.
-            db.setTransactionSuccessful()
-            db.endTransaction()
-            txActive = false
+            flush()
 
             // Guard the trailing metadata writes: if deleteRegion() closes the db
             // mid-download, setMetadata would throw and abort the flow before the
@@ -207,17 +238,52 @@ class OfflineTileManager(
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to write final region metadata (db may have been closed)", e)
             }
-            val errorMsg = if (failed > 0) "$failed of $total tiles failed to download" else null
-            emit(DownloadProgress(downloaded, total, bytesDownloaded, bytesDownloaded, true, errorMsg))
+            val errorMsg = if (failed > 0) "$failed of $totalInt tiles failed to download" else null
+            emit(DownloadProgress(downloaded, totalInt, bytesDownloaded, bytesDownloaded, true, errorMsg))
         } finally {
-            // If the flow was cancelled (or threw) mid-transaction, end it
-            // without marking successful — this rolls back uncommitted inserts.
-            if (txActive) {
-                try { db.endTransaction() } catch (_: Exception) { }
-            }
-            lock.withLock { pinnedDatabases.remove(regionId) }
+            lock.withLock { pinnedDatabases.remove(regionId); evictIfNeeded() }
         }
     }.flowOn(Dispatchers.IO)
+
+    /** Fetches one tile with exponential backoff on 429/503. Returns null on permanent failure. */
+    private suspend fun fetchTile(tile: TileCalculator.TileCoord): ByteArray? {
+        val url = tileCalculator.tileUrl(tileUrlTemplate, tile.x, tile.y, tile.z)
+        var attempt = 0
+        while (true) {
+            val request = Request.Builder().url(url).header("User-Agent", userAgent).build()
+            val call = httpClient.newCall(request)
+            val response = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) cont.resume(response) else response.close()
+                    }
+                })
+            }
+            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { c ->
+                if (c != null) call.cancel()
+            }
+            val retryDelay: Long
+            try {
+                response.use { resp ->
+                    if (resp.isSuccessful) return resp.body?.bytes()
+                    if ((resp.code == 429 || resp.code == 503) && attempt < maxRetries) {
+                        val retryAfter = resp.header("Retry-After")?.toLongOrNull()?.times(1000)
+                        retryDelay = (retryAfter ?: (1000L shl attempt)).coerceIn(0L, MAX_BACKOFF_MS)
+                    } else {
+                        return null
+                    }
+                }
+            } finally {
+                handle?.dispose()
+            }
+            attempt++
+            delay(retryDelay)
+        }
+    }
 
     fun getDownloadedRegions(): List<OfflineRegion> {
         return tilesDir.listFiles { file -> file.extension == "mbtiles" }?.mapNotNull { file ->
@@ -278,6 +344,7 @@ class OfflineTileManager(
     }
 
     fun deleteRegion(regionId: String) {
+        if (!isValidRegionId(regionId)) return
         lock.withLock {
             databases[regionId]?.close()
             databases.remove(regionId)
@@ -308,8 +375,19 @@ class OfflineTileManager(
         }
     }
 
+    internal fun getTileIndexSize(): Int = lock.withLock { tileRegionIndex.size }
+
     companion object {
         private const val TAG = "OfflineTileManager"
         private const val MAX_OPEN_DATABASES = 5
+        internal const val MAX_TILE_INDEX_ENTRIES = 10_000
+        private const val BATCH_SIZE = 200
+        private const val MAX_RETRIES = 3
+        private const val MAX_BACKOFF_MS = 60_000L
+        private const val MAX_CONSECUTIVE_FAILURES = 20
+        private const val DEFAULT_REQUEST_DELAY_MS = 250L
+        const val DEFAULT_USER_AGENT = "NOMAD-Android/1.0 (offline survival app; user-initiated region download)"
+        const val DEFAULT_TILE_URL_TEMPLATE = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        private val REGION_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
     }
 }

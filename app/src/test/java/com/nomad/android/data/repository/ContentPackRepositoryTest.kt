@@ -219,6 +219,36 @@ class ContentPackRepositoryTest {
         }
     }
 
+    @Test
+    fun `getPackFile rejects empty and dot pack ids`() {
+        assertNull(repository.getPackFile(""))
+        assertNull(repository.getPackFile("."))
+        assertNull(repository.getPackFile("../contentPacks"))
+    }
+
+    @Test
+    fun `downloadPack rejects http and malformed urls`() = runTest {
+        val httpResult = runCatching {
+            repository.downloadPack(testPack, "http://example.com/pack.zip").toList()
+        }
+        assertTrue(httpResult.isFailure)
+
+        val badResult = runCatching {
+            repository.downloadPack(testPack, "https://").toList()
+        }
+        assertTrue(badResult.isFailure)
+    }
+
+    @Test
+    fun `downloadPack rejects empty and dot pack ids`() = runTest {
+        val url = mockWebServer.url("/pack.zip").toString()
+        val dotPack = testPack.copy(id = ".")
+        assertTrue(runCatching { repository.downloadPack(dotPack, url).toList() }.isFailure)
+
+        val emptyPack = testPack.copy(id = "")
+        assertTrue(runCatching { repository.downloadPack(emptyPack, url).toList() }.isFailure)
+    }
+
     // --- Fake DAO ---
 
     class FakeContentPackDao : ContentPackDao {

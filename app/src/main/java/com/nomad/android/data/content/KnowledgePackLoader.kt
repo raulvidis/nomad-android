@@ -19,8 +19,6 @@ import org.json.JSONObject
 object KnowledgePackLoader {
 
     private const val TAG = "KnowledgePackLoader"
-    private const val RESOURCE_NAME = "survival_content"
-    private const val RESOURCE_TYPE = "raw"
 
     fun load(context: Context): List<KnowledgeEntry> {
         val json = readResource(context) ?: return emptyList()
@@ -52,13 +50,7 @@ object KnowledgePackLoader {
     }
 
     private fun readResource(context: Context): String? = try {
-        val resId = context.resources.getIdentifier(RESOURCE_NAME, RESOURCE_TYPE, context.packageName)
-        if (resId == 0) {
-            Log.w(TAG, "Bundled knowledge resource '$RESOURCE_NAME' not found")
-            null
-        } else {
-            context.resources.openRawResource(resId).bufferedReader().use { it.readText() }
-        }
+        context.resources.openRawResource(com.nomad.android.R.raw.survival_content).bufferedReader().use { it.readText() }
     } catch (e: Exception) {
         Log.w(TAG, "Failed to read bundled knowledge resource", e)
         null

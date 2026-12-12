@@ -35,7 +35,7 @@ class TileCalculatorTest {
             west = 2.34,
             minZoom = 14,
             maxZoom = 14
-        )
+        ).toList()
         assertFalse(tiles.isEmpty())
         assertTrue(tiles.size > 1)
     }
@@ -45,17 +45,62 @@ class TileCalculatorTest {
         val tilesZ14 = TileCalculator.getTilesForBounds(
             north = 48.87, south = 48.85, east = 2.36, west = 2.34,
             minZoom = 14, maxZoom = 14
-        )
+        ).toList()
         val tilesZ14to15 = TileCalculator.getTilesForBounds(
             north = 48.87, south = 48.85, east = 2.36, west = 2.34,
             minZoom = 14, maxZoom = 15
-        )
+        ).toList()
         assertTrue(tilesZ14to15.size > tilesZ14.size)
     }
 
     @Test
+    fun countTiles_matches_lazy_sequence_without_allocating() {
+        val count = TileCalculator.countTiles(
+            north = 48.87, south = 48.85, east = 2.36, west = 2.34,
+            minZoom = 12, maxZoom = 14
+        )
+        val materialized = TileCalculator.getTilesForBounds(
+            north = 48.87, south = 48.85, east = 2.36, west = 2.34,
+            minZoom = 12, maxZoom = 14
+        ).toList()
+        assertEquals(materialized.size.toLong(), count)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun getTilesForBounds_rejects_region_exceeding_hard_cap() {
+        // Whole world at zoom 10 = 1,048,576 tiles >> MAX_TILES_PER_REGION (50,000)
+        TileCalculator.getTilesForBounds(
+            north = 85.0, south = -85.0, east = 180.0, west = -180.0,
+            minZoom = 10, maxZoom = 10
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun latLngToTile_rejects_zoom_above_22() {
+        TileCalculator.latLngToTile(0.0, 0.0, 23)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun latLngToTile_rejects_negative_zoom() {
+        TileCalculator.latLngToTile(0.0, 0.0, -1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun countTiles_rejects_minZoom_greater_than_maxZoom() {
+        TileCalculator.countTiles(48.87, 48.85, 2.36, 2.34, 15, 12)
+    }
+
+    @Test
+    fun tileUrl_substitutes_template_placeholders() {
+        assertEquals(
+            "https://tiles.example.com/12/2048/1400.png",
+            TileCalculator.tileUrl("https://tiles.example.com/{z}/{x}/{y}.png", 2048, 1400, 12)
+        )
+    }
+
+    @Test
     fun estimateSizeBytes_is_reasonable() {
-        val size = TileCalculator.estimateSizeBytes(100)
+        val size = TileCalculator.estimateSizeBytes(100L)
         assertEquals(100 * 15_000L, size)
     }
 
