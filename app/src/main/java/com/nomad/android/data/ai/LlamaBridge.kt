@@ -2,16 +2,20 @@ package com.nomad.android.data.ai
 
 import android.util.Log
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlin.coroutines.coroutineContext
 
 /**
  * Kotlin facade over the libnomad_llm.so JNI bridge. Single-instance:
- * llama.cpp keeps a global model+context, so we model this provider as
- * an object with thread-safe load/generate guards.
+ * llama.cpp keeps a global model+context, so all operations are serialized
+ * through a coroutine-scoped reentrant [ReentrantSessionLock] (backed by a
+ * Kotlin `Mutex`) and paired with `g_engine_mutex` in native code.
  */
 object LlamaBridge {
 
@@ -26,18 +30,32 @@ object LlamaBridge {
         false
     }
 
-    private val busy = AtomicBoolean(false)
+    private val lock = ReentrantSessionLock()
     @Volatile private var loadedPath: String? = null
 
     val isAvailable: Boolean get() = available
-    val isModelLoaded: Boolean get() = available && nativeIsLoaded()
 
     /**
-     * Validates the file's GGUF header against an architecture allowlist,
-     * then hands it to llama_model_load_from_file. The validation step is
-     * defense against models that crash the loader instead of returning
-     * NULL — many published GGUFs misrepresent their architecture or
-     * embed unsupported tokenizers.
+     * Hold exclusive access to the bridge across a multi-step session (such as
+     * a full [ChatAgent] turn) so [unload] / model switches cannot interleave.
+     */
+    suspend fun <T> withSession(block: suspend () -> T): T = lock.withLock(block)
+
+    /**
+     * Returns true if a model is loaded in native memory. When [file] is
+     * provided, also verifies that the currently loaded model matches [file].
+     */
+    suspend fun isLoaded(file: File? = null): Boolean = lock.withFlowSafeLock {
+        if (!available) return@withFlowSafeLock false
+        val loaded = withContext(Dispatchers.IO) { nativeIsLoaded() }
+        loaded && (file == null || loadedPath == file.absolutePath)
+    }
+
+    suspend fun isModelLoaded(): Boolean = isLoaded(null)
+
+    /**
+     * Validates the file's GGUF header against an architecture check, then
+     * hands it to llama_model_load_from_file.
      */
     suspend fun loadModel(file: File, contextSize: Int = 0): Result<Unit> = withContext(Dispatchers.IO) {
         if (!available) {
@@ -63,33 +81,38 @@ object LlamaBridge {
             GgufMetadata.Verdict.Ok -> Unit
         }
 
-        if (!busy.compareAndSet(false, true)) {
-            return@withContext Result.failure(IllegalStateException("Provider is busy."))
-        }
-        try {
+        lock.withFlowSafeLock {
             val ok = nativeLoadModel(file.absolutePath, contextSize)
             if (!ok) {
-                val err = nativeGetLastError().ifBlank { "llama_model_load_from_file returned NULL" }
-                return@withContext Result.failure(IllegalStateException(err))
+                loadedPath = null
+                val err = lastError("llama_model_load_from_file returned NULL")
+                Result.failure(IllegalStateException(err))
+            } else {
+                loadedPath = file.absolutePath
+                Log.i(TAG, "loaded ${file.name}")
+                Result.success(Unit)
             }
-            loadedPath = file.absolutePath
-            Log.i(TAG, "loaded ${file.name}")
-            Result.success(Unit)
-        } finally {
-            busy.set(false)
         }
     }
 
-    fun unload() {
-        if (available) {
-            nativeUnloadModel()
-            loadedPath = null
+    suspend fun unload() {
+        lock.withFlowSafeLock {
+            if (available) {
+                withContext(Dispatchers.IO) { nativeUnloadModel() }
+                loadedPath = null
+            }
         }
     }
 
     /** Reset the per-conversation state (clears KV cache and chat history). */
-    fun resetConversation() {
-        if (available && nativeIsLoaded()) nativeResetConversation()
+    suspend fun resetConversation() {
+        lock.withFlowSafeLock {
+            if (available) {
+                withContext(Dispatchers.IO) {
+                    if (nativeIsLoaded()) nativeResetConversation()
+                }
+            }
+        }
     }
 
     /**
@@ -97,37 +120,41 @@ object LlamaBridge {
      * on every conversation render. Persistent across resetConversation
      * — only nativeUnloadModel / shutdown clears it.
      */
-    fun setSystemPrompt(prompt: String) {
-        if (available) nativeSetSystemPrompt(prompt)
+    suspend fun setSystemPrompt(prompt: String) {
+        lock.withFlowSafeLock {
+            if (available) {
+                withContext(Dispatchers.IO) { nativeSetSystemPrompt(prompt) }
+            }
+        }
     }
 
     /**
      * Submit a user prompt and stream the assistant's response token-by-token.
-     * [onChunk] is called from a worker thread for each decoded UTF-8 chunk.
-     * Returns true on normal end-of-generation; false on any failure.
+     * [onChunk] runs in the caller's coroutine context so `flow { emit(...) }`
+     * collectors do not violate Flow context invariants.
      */
     suspend fun chat(
         prompt: String,
         onChunk: suspend (String) -> Unit,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (!available)         return@withContext Result.failure(IllegalStateException("Native library unavailable"))
-        if (!nativeIsLoaded())  return@withContext Result.failure(IllegalStateException("No model loaded"))
-        if (!busy.compareAndSet(false, true)) {
-            return@withContext Result.failure(IllegalStateException("Already generating"))
+    ): Result<Unit> = lock.withFlowSafeLock {
+        if (!available) return@withFlowSafeLock Result.failure(IllegalStateException("Native library unavailable"))
+        if (!withContext(Dispatchers.IO) { nativeIsLoaded() }) {
+            return@withFlowSafeLock Result.failure(IllegalStateException("No model loaded"))
         }
-        try {
-            if (!nativeSubmitUserPrompt(prompt)) {
-                val err = nativeGetLastError().ifBlank { "Failed to submit prompt" }
-                return@withContext Result.failure(IllegalStateException(err))
+        withAbortOnCancel {
+            val submitted = withContext(Dispatchers.IO) { nativeSubmitUserPrompt(prompt) }
+            coroutineContext.ensureActive()
+            if (!submitted) {
+                val err = withContext(Dispatchers.IO) { lastError("Failed to submit prompt") }
+                return@withAbortOnCancel Result.failure(IllegalStateException(err))
             }
             while (true) {
-                ensureActive()
-                val chunk = nativeNextToken() ?: break
-                if (chunk.isNotEmpty()) onChunk(chunk)
+                coroutineContext.ensureActive()
+                val bytes = withContext(Dispatchers.IO) { nativeNextToken() } ?: break
+                coroutineContext.ensureActive()
+                if (bytes.isNotEmpty()) onChunk(String(bytes, Charsets.UTF_8))
             }
             Result.success(Unit)
-        } finally {
-            busy.set(false)
         }
     }
 
@@ -138,59 +165,47 @@ object LlamaBridge {
      *   "[attachments: ...]" suffix when [attachmentsJson] describes any.
      * - If [prompt] is empty: skip the user-append and re-render. This
      *   is how we continue after appendToolResult().
-     *
-     * After this returns true, stream the assistant tokens via [streamTokens]
-     * until EOG, then call [finishTurnAndParse] to extract tool calls.
      */
     suspend fun submitTurn(
         prompt: String,
         attachmentsJson: String,
         toolsJson: String,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (!available || !nativeIsLoaded()) {
-            return@withContext Result.failure(IllegalStateException("No model loaded"))
+    ): Result<Unit> = lock.withFlowSafeLock {
+        if (!available || !withContext(Dispatchers.IO) { nativeIsLoaded() }) {
+            return@withFlowSafeLock Result.failure(IllegalStateException("No model loaded"))
         }
-        if (!busy.compareAndSet(false, true)) {
-            return@withContext Result.failure(IllegalStateException("Already generating"))
-        }
-        try {
-            if (!nativeSubmitTurn(prompt, attachmentsJson, toolsJson)) {
-                val err = nativeGetLastError().ifBlank { "Failed to submit turn" }
+        withAbortOnCancel {
+            val submitted = withContext(Dispatchers.IO) {
+                nativeSubmitTurn(prompt, attachmentsJson, toolsJson)
+            }
+            coroutineContext.ensureActive()
+            if (!submitted) {
+                val err = withContext(Dispatchers.IO) { lastError("Failed to submit turn") }
                 Result.failure(IllegalStateException(err))
             } else {
                 Result.success(Unit)
             }
-        } finally {
-            busy.set(false)
         }
     }
 
     /**
      * Stream tokens for the most recent submit. Calls [onChunk] for each
      * decoded UTF-8 chunk; returns when the model emits EOG.
-     *
-     * Unlike [chat], does NOT submit a prompt — submission is the
-     * caller's responsibility via [submitTurn]. This split is what lets
-     * the agent loop interleave submit / stream / finish / append-result.
      */
     suspend fun streamTokens(
         onChunk: suspend (String) -> Unit,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (!available || !nativeIsLoaded()) {
-            return@withContext Result.failure(IllegalStateException("No model loaded"))
+    ): Result<Unit> = lock.withFlowSafeLock {
+        if (!available || !withContext(Dispatchers.IO) { nativeIsLoaded() }) {
+            return@withFlowSafeLock Result.failure(IllegalStateException("No model loaded"))
         }
-        if (!busy.compareAndSet(false, true)) {
-            return@withContext Result.failure(IllegalStateException("Already streaming"))
-        }
-        try {
+        withAbortOnCancel {
             while (true) {
-                ensureActive()
-                val chunk = nativeNextToken() ?: break
-                if (chunk.isNotEmpty()) onChunk(chunk)
+                coroutineContext.ensureActive()
+                val bytes = withContext(Dispatchers.IO) { nativeNextToken() } ?: break
+                coroutineContext.ensureActive()
+                if (bytes.isNotEmpty()) onChunk(String(bytes, Charsets.UTF_8))
             }
             Result.success(Unit)
-        } finally {
-            busy.set(false)
         }
     }
 
@@ -212,10 +227,13 @@ object LlamaBridge {
      * assistant message in the native history with the structured one,
      * so the next [submitTurn] renders it correctly.
      */
-    fun finishTurnAndParse(): ParsedTurn {
-        if (!available || !nativeIsLoaded()) return ParsedTurn("", emptyList())
-        val raw = nativeFinishTurnAndParse()
-        return try {
+    suspend fun finishTurnAndParse(): ParsedTurn = lock.withFlowSafeLock {
+        if (!available || !withContext(Dispatchers.IO) { nativeIsLoaded() }) {
+            return@withFlowSafeLock ParsedTurn("", emptyList())
+        }
+        val rawBytes = withContext(Dispatchers.IO) { nativeFinishTurnAndParse() }
+        val raw = String(rawBytes, Charsets.UTF_8)
+        try {
             val o = JSONObject(raw)
             val content = o.optString("content", "")
             val arr = o.optJSONArray("tool_calls")
@@ -239,20 +257,52 @@ object LlamaBridge {
      * on the next [submitTurn] call. Safe to call multiple times in a
      * row (one per tool call).
      */
-    fun appendToolResult(callId: String, name: String, content: String) {
-        if (available && nativeIsLoaded()) nativeAppendToolResult(callId, name, content)
+    suspend fun appendToolResult(callId: String, name: String, content: String) {
+        lock.withFlowSafeLock {
+            if (available) {
+                withContext(Dispatchers.IO) {
+                    if (nativeIsLoaded()) nativeAppendToolResult(callId, name, content)
+                }
+            }
+        }
     }
+
+    private suspend fun <T> withAbortOnCancel(block: suspend () -> T): T {
+        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException && available) {
+                nativeRequestAbort()
+            }
+        }
+        return try {
+            block()
+        } catch (e: CancellationException) {
+            if (available) {
+                nativeRequestAbort()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    nativeClearStreamingState()
+                }
+            }
+            throw e
+        } finally {
+            handle?.dispose()
+        }
+    }
+
+    private fun lastError(fallback: String): String =
+        String(nativeGetLastError(), Charsets.UTF_8).ifBlank { fallback }
 
     // ── Native bindings (implemented in cpp/llama-jni.cpp) ──────────────
 
     @JvmStatic private external fun nativeInit()
     @JvmStatic private external fun nativeShutdown()
-    @JvmStatic private external fun nativeGetLastError(): String
+    @JvmStatic private external fun nativeGetLastError(): ByteArray
+    @JvmStatic private external fun nativeRequestAbort()
+    @JvmStatic private external fun nativeClearStreamingState()
     @JvmStatic private external fun nativeLoadModel(path: String, nCtx: Int): Boolean
     @JvmStatic private external fun nativeUnloadModel()
     @JvmStatic private external fun nativeIsLoaded(): Boolean
     @JvmStatic private external fun nativeSubmitUserPrompt(prompt: String): Boolean
-    @JvmStatic private external fun nativeNextToken(): String?
+    @JvmStatic private external fun nativeNextToken(): ByteArray?
     @JvmStatic private external fun nativeResetConversation()
     @JvmStatic private external fun nativeSetSystemPrompt(prompt: String)
 
@@ -262,7 +312,7 @@ object LlamaBridge {
         attachmentsJson: String,
         toolsJson: String,
     ): Boolean
-    @JvmStatic private external fun nativeFinishTurnAndParse(): String
+    @JvmStatic private external fun nativeFinishTurnAndParse(): ByteArray
     @JvmStatic private external fun nativeAppendToolResult(
         callId: String,
         name: String,

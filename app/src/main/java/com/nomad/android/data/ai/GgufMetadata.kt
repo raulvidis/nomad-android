@@ -80,7 +80,7 @@ object GgufMetadata {
             for (i in 0 until metaCount) {
                 if (buf.remaining() < 12) return@use null
                 val key = readString(buf) ?: return@use null
-                if (!buf.hasRemaining()) return@use null
+                if (buf.remaining() < 4) return@use null
                 val type = buf.int
                 val ok = skipValueCapturing(buf, type, key) { k, v ->
                     when (k) {
@@ -90,7 +90,7 @@ object GgufMetadata {
                     }
                 }
                 if (!ok) return@use null
-                if (arch != null && name != null && tokModel != null) break
+                if (arch != null) break
             }
             Header(arch, name, tokModel)
         }

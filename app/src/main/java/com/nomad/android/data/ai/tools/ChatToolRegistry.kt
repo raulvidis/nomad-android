@@ -1,5 +1,6 @@
 package com.nomad.android.data.ai.tools
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -54,6 +55,8 @@ class ChatToolRegistry(
             withTimeout(TIMEOUT_MS) { tool.execute(args) }
         } catch (_: TimeoutCancellationException) {
             ToolResult.Err("tool timed out after ${TIMEOUT_MS / 1000}s")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ToolResult.Err("${e.javaClass.simpleName}: ${e.message ?: "unknown error"}")
         }

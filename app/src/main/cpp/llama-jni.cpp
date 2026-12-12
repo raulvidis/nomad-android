@@ -7,6 +7,8 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <sstream>
@@ -69,6 +71,12 @@ constexpr int BATCH_SIZE    = 512;
 constexpr int N_THREADS     = 4;
 constexpr int N_PREDICT     = 1024;
 
+// Guards all mutable engine globals below. Acquired by every JNI entry point
+// that reads or mutates engine state (except nativeRequestAbort, which sets
+// g_abort lock-free so an in-flight llama_decode can be interrupted).
+static std::mutex                 g_engine_mutex;
+static std::atomic<bool>          g_abort{false};
+
 static llama_model              * g_model        = nullptr;
 static llama_context            * g_ctx          = nullptr;
 static llama_batch                g_batch        = {};
@@ -84,9 +92,15 @@ static std::string                g_system_prompt; // prepended on every render
 // parser params (format + serialized PEG arena) at EOG.
 static common_chat_params         g_chat_params;
 
+static bool abort_callback(void * /*data*/) {
+    return g_abort.load(std::memory_order_relaxed);
+}
+
 static void reset_streaming_buffers();
 
+// Caller must hold g_engine_mutex.
 static void reset_engine_state() {
+    g_abort.store(false, std::memory_order_relaxed);
     if (g_sampler) { common_sampler_free(g_sampler); g_sampler = nullptr; }
     g_chat_tmpl.reset();
     if (g_batch.token != nullptr) { llama_batch_free(g_batch); g_batch = {}; }
@@ -100,27 +114,95 @@ static void reset_engine_state() {
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-static bool is_valid_utf8(const std::string & s) {
-    const auto * b = reinterpret_cast<const unsigned char *>(s.c_str());
-    while (*b) {
-        int n;
-        if ((*b & 0x80) == 0)        n = 1;
-        else if ((*b & 0xE0) == 0xC0) n = 2;
-        else if ((*b & 0xF0) == 0xE0) n = 3;
-        else if ((*b & 0xF8) == 0xF0) n = 4;
-        else return false;
-        b += 1;
-        for (int i = 1; i < n; i++, b++) {
-            if ((*b & 0xC0) != 0x80) return false;
-        }
+// Convert a std::string containing standard UTF-8 bytes into a Java byte[].
+// Avoids JNI's NewStringUTF(), which expects Modified UTF-8 and aborts ART
+// under CheckJNI when handed 4-byte UTF-8 sequences (e.g. emoji).
+static jbyteArray to_jbyte_array(JNIEnv * env, const std::string & s) {
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(s.size()));
+    if (!arr) return nullptr;
+    if (!s.empty()) {
+        env->SetByteArrayRegion(
+            arr, 0, static_cast<jsize>(s.size()),
+            reinterpret_cast<const jbyte *>(s.data()));
     }
-    return true;
+    return arr;
+}
+
+// Consume as many complete UTF-8 sequences (and genuinely invalid bytes,
+// replaced immediately with U+FFFD) as possible from `buf`, leaving only a
+// valid incomplete trailing multi-byte prefix (1-3 bytes) in `buf` to wait
+// for the next token piece.
+static std::string extract_utf8_chunk(std::string & buf) {
+    std::string out;
+    out.reserve(buf.size());
+    const auto * data = reinterpret_cast<const unsigned char *>(buf.data());
+    const size_t len = buf.size();
+    size_t i = 0;
+
+    while (i < len) {
+        const unsigned char b0 = data[i];
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char>(b0));
+            i += 1;
+            continue;
+        }
+
+        size_t seq_len = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            seq_len = 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            seq_len = 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            seq_len = 4;
+        } else {
+            // Invalid lead byte (0x80..0xC1, 0xF5..0xFF) -> U+FFFD
+            out.append("\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+
+        const size_t avail = len - i;
+        const size_t check = std::min(seq_len, avail);
+        bool valid_prefix = true;
+        for (size_t k = 1; k < check; ++k) {
+            const unsigned char bk = data[i + k];
+            if ((bk & 0xC0) != 0x80) {
+                valid_prefix = false;
+                break;
+            }
+            if (k == 1) {
+                if (b0 == 0xE0 && bk < 0xA0) { valid_prefix = false; break; }
+                if (b0 == 0xED && bk >= 0xA0) { valid_prefix = false; break; }
+                if (b0 == 0xF0 && bk < 0x90) { valid_prefix = false; break; }
+                if (b0 == 0xF4 && bk > 0x8F) { valid_prefix = false; break; }
+            }
+        }
+
+        if (!valid_prefix) {
+            out.append("\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+
+        if (avail < seq_len) {
+            // Valid incomplete trailing multi-byte sequence (1..3 bytes):
+            // defer until more bytes arrive.
+            break;
+        }
+
+        out.append(buf, i, seq_len);
+        i += seq_len;
+    }
+
+    buf.erase(0, i);
+    return out;
 }
 
 // ── JNI surface ──────────────────────────────────────────────────────────
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeInit(JNIEnv *, jclass) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
     if (g_initialized) return;
     llama_log_set(log_callback, nullptr);
     llama_backend_init();
@@ -130,6 +212,8 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeInit(JNIEnv *, jclass) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeShutdown(JNIEnv *, jclass) {
+    g_abort.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
     reset_engine_state();
     if (g_initialized) {
         llama_backend_free();
@@ -137,90 +221,143 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeShutdown(JNIEnv *, jclass) {
     }
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeGetLastError(JNIEnv * env, jclass) {
-    return env->NewStringUTF(get_and_clear_last_error().c_str());
+    return to_jbyte_array(env, get_and_clear_last_error());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nomad_android_data_ai_LlamaBridge_nativeRequestAbort(JNIEnv *, jclass) {
+    // Lock-free: called from another thread while prefill/decode holds g_engine_mutex.
+    g_abort.store(true, std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nomad_android_data_ai_LlamaBridge_nativeClearStreamingState(JNIEnv *, jclass) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    reset_streaming_buffers();
+    g_abort.store(false, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeLoadModel(
         JNIEnv * env, jclass, jstring jpath, jint requested_n_ctx) {
 
-    reset_engine_state();
-
-    const char * path = env->GetStringUTFChars(jpath, nullptr);
-    if (!path) {
+    const char * raw_path = jpath ? env->GetStringUTFChars(jpath, nullptr) : nullptr;
+    if (!raw_path) {
         LOGE("nativeLoadModel: failed to read path string");
         return JNI_FALSE;
     }
+    const std::string model_path(raw_path);
+    env->ReleaseStringUTFChars(jpath, raw_path);
 
-    LOGI("loading model: %s  ctx=%d", path, requested_n_ctx);
-    llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap  = true;
-    mparams.use_mlock = false;
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    reset_engine_state();
 
-    g_model = llama_model_load_from_file(path, mparams);
-    env->ReleaseStringUTFChars(jpath, path);
+    try {
+        LOGI("loading model: %s  ctx=%d", model_path.c_str(), requested_n_ctx);
+        llama_model_params mparams = llama_model_default_params();
+        mparams.use_mmap  = true;
+        mparams.use_mlock = false;
 
-    if (!g_model) {
-        LOGE("llama_model_load_from_file returned NULL");
+        g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+        if (!g_model) {
+            LOGE("llama_model_load_from_file returned NULL");
+            return JNI_FALSE;
+        }
+
+        // Context size: 0 → DEFAULT_N_CTX; user-supplied otherwise. Cap to
+        // the trained context (going higher requires RoPE scaling which we
+        // don't configure).
+        int n_ctx = requested_n_ctx > 0 ? (int) requested_n_ctx : DEFAULT_N_CTX;
+        const int trained = llama_model_n_ctx_train(g_model);
+        if (trained > 0 && n_ctx > trained) {
+            LOGW("requested ctx %d > trained %d, clamping", n_ctx, trained);
+            n_ctx = trained;
+        }
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = n_ctx;
+        cparams.n_batch         = BATCH_SIZE;
+        cparams.n_ubatch        = BATCH_SIZE;
+        cparams.n_threads       = N_THREADS;
+        cparams.n_threads_batch = N_THREADS;
+
+        g_ctx = llama_init_from_model(g_model, cparams);
+        if (!g_ctx) {
+            LOGE("llama_init_from_model returned NULL");
+            reset_engine_state();
+            return JNI_FALSE;
+        }
+        llama_set_abort_callback(g_ctx, abort_callback, nullptr);
+
+        g_batch = llama_batch_init(BATCH_SIZE, 0, 1);
+        if (!g_batch.token) {
+            LOGE("llama_batch_init returned NULL token buffer");
+            reset_engine_state();
+            return JNI_FALSE;
+        }
+
+        g_chat_tmpl = common_chat_templates_init(g_model, "");
+        if (!g_chat_tmpl) {
+            LOGE("common_chat_templates_init returned NULL");
+            reset_engine_state();
+            return JNI_FALSE;
+        }
+
+        common_params_sampling sparams;
+        sparams.temp           = 0.7f;
+        sparams.top_k          = 40;
+        sparams.top_p          = 0.9f;
+        sparams.min_p          = 0.05f;
+        sparams.penalty_repeat = 1.1f;
+        g_sampler = common_sampler_init(g_model, sparams);
+        if (!g_sampler) {
+            LOGE("common_sampler_init returned NULL");
+            reset_engine_state();
+            return JNI_FALSE;
+        }
+
+        g_chat_msgs.clear();
+        g_position = 0;
+
+        char desc[256] = {0};
+        llama_model_desc(g_model, desc, sizeof(desc));
+        LOGI("loaded: %s (%.1f B params)", desc,
+             (double) llama_model_n_params(g_model) / 1e9);
+
+        return JNI_TRUE;
+    } catch (const std::exception & e) {
+        LOGE("nativeLoadModel threw: %s", e.what());
+        {
+            std::lock_guard<std::mutex> log_lock(g_log_mutex);
+            g_last_error = std::string("Native exception loading model: ") + e.what();
+        }
+        reset_engine_state();
+        return JNI_FALSE;
+    } catch (...) {
+        LOGE("nativeLoadModel threw unknown exception");
+        {
+            std::lock_guard<std::mutex> log_lock(g_log_mutex);
+            g_last_error = "Native exception loading model (unknown type)";
+        }
+        reset_engine_state();
         return JNI_FALSE;
     }
-
-    // Context size: 0 → DEFAULT_N_CTX; user-supplied otherwise. Cap to
-    // the trained context (going higher requires RoPE scaling which we
-    // don't configure).
-    int n_ctx = requested_n_ctx > 0 ? (int) requested_n_ctx : DEFAULT_N_CTX;
-    const int trained = llama_model_n_ctx_train(g_model);
-    if (trained > 0 && n_ctx > trained) {
-        LOGW("requested ctx %d > trained %d, clamping", n_ctx, trained);
-        n_ctx = trained;
-    }
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx           = n_ctx;
-    cparams.n_batch         = BATCH_SIZE;
-    cparams.n_ubatch        = BATCH_SIZE;
-    cparams.n_threads       = N_THREADS;
-    cparams.n_threads_batch = N_THREADS;
-
-    g_ctx = llama_init_from_model(g_model, cparams);
-    if (!g_ctx) {
-        LOGE("llama_init_from_model returned NULL");
-        llama_model_free(g_model); g_model = nullptr;
-        return JNI_FALSE;
-    }
-
-    g_batch      = llama_batch_init(BATCH_SIZE, 0, 1);
-    g_chat_tmpl  = common_chat_templates_init(g_model, "");
-
-    common_params_sampling sparams;
-    sparams.temp     = 0.7f;
-    sparams.top_k    = 40;
-    sparams.top_p    = 0.9f;
-    sparams.min_p    = 0.05f;
-    sparams.penalty_repeat = 1.1f;
-    g_sampler = common_sampler_init(g_model, sparams);
-
-    g_chat_msgs.clear();
-    g_position = 0;
-
-    char desc[256] = {0};
-    llama_model_desc(g_model, desc, sizeof(desc));
-    LOGI("loaded: %s (%.1f B params)", desc,
-         (double) llama_model_n_params(g_model) / 1e9);
-
-    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeUnloadModel(JNIEnv *, jclass) {
+    g_abort.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
     reset_engine_state();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeIsLoaded(JNIEnv *, jclass) {
-    return (g_ctx != nullptr) ? JNI_TRUE : JNI_FALSE;
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    return (g_ctx != nullptr && g_sampler != nullptr && g_chat_tmpl != nullptr)
+        ? JNI_TRUE : JNI_FALSE;
 }
 
 // Submit a user prompt: format it with the chat template, tokenize,
@@ -263,17 +400,24 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitUserPrompt(
         JNIEnv * env, jclass, jstring jprompt) {
 
-    if (!g_ctx) { LOGE("nativeSubmitUserPrompt: no model loaded"); return JNI_FALSE; }
-    const char * cprompt = env->GetStringUTFChars(jprompt, nullptr);
+    const char * cprompt = jprompt ? env->GetStringUTFChars(jprompt, nullptr) : nullptr;
     if (!cprompt) return JNI_FALSE;
+    const std::string prompt_str(cprompt);
+    env->ReleaseStringUTFChars(jprompt, cprompt);
+
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    if (!g_ctx || !g_chat_tmpl || !g_sampler) {
+        LOGE("nativeSubmitUserPrompt: no model loaded");
+        return JNI_FALSE;
+    }
 
     try {
+        g_abort.store(false, std::memory_order_relaxed);
         reset_streaming_buffers();
 
         common_chat_msg msg;
         msg.role    = "user";
-        msg.content = cprompt;
-        env->ReleaseStringUTFChars(jprompt, cprompt);
+        msg.content = prompt_str;
         g_chat_msgs.push_back(msg);
 
         // Render the *full* conversation. common_chat_format_single
@@ -309,7 +453,7 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitUserPrompt(
         // Clear KV cache + sampler + position so we decode the whole
         // (re-rendered) conversation cleanly.
         llama_memory_clear(llama_get_memory(g_ctx), false);
-        if (g_sampler) common_sampler_reset(g_sampler);
+        common_sampler_reset(g_sampler);
         g_position = 0;
 
         // add_special: only when the template didn't render a BOS itself
@@ -326,12 +470,17 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitUserPrompt(
         if ((int) tokens.size() >= n_ctx_max - 16) {
             LOGE("conversation history (%d tokens) exceeds context window (%d)",
                  (int) tokens.size(), n_ctx_max);
-            std::lock_guard<std::mutex> lock(g_log_mutex);
+            std::lock_guard<std::mutex> log_lock(g_log_mutex);
             g_last_error = "Conversation too long for the configured context size — open Settings and pick a larger context, or clear the chat.";
             return JNI_FALSE;
         }
 
         for (size_t i = 0; i < tokens.size(); i += BATCH_SIZE) {
+            if (g_abort.load(std::memory_order_relaxed)) {
+                LOGI("nativeSubmitUserPrompt: aborted during prefill");
+                reset_streaming_buffers();
+                return JNI_FALSE;
+            }
             const int cur = std::min<int>(BATCH_SIZE, tokens.size() - i);
             common_batch_clear(g_batch);
             for (int j = 0; j < cur; j++) {
@@ -340,6 +489,7 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitUserPrompt(
             }
             if (llama_decode(g_ctx, g_batch) != 0) {
                 LOGE("llama_decode failed during prompt");
+                reset_streaming_buffers();
                 return JNI_FALSE;
             }
         }
@@ -347,23 +497,30 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitUserPrompt(
         return JNI_TRUE;
     } catch (const std::exception & e) {
         LOGE("nativeSubmitUserPrompt threw: %s", e.what());
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = std::string("Native exception: ") + e.what();
+        reset_streaming_buffers();
         return JNI_FALSE;
     } catch (...) {
         LOGE("nativeSubmitUserPrompt threw unknown exception");
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = "Native exception (unknown type)";
+        reset_streaming_buffers();
         return JNI_FALSE;
     }
 }
 
-// Sample one token. Returns the decoded UTF-8 fragment, "" if the token
-// expanded into invalid UTF-8 (caller should re-call to accumulate), or
-// null when the model emits EOG (end-of-generation).
-extern "C" JNIEXPORT jstring JNICALL
+// Sample one token. Returns UTF-8 bytes as jbyteArray, an empty byte[] if
+// waiting on an incomplete multi-byte UTF-8 sequence (caller should re-call),
+// or null when the model emits EOG / aborts / fails.
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeNextToken(JNIEnv * env, jclass) {
-    if (!g_ctx || !g_sampler) return nullptr;
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    if (!g_ctx || !g_sampler || !g_model) return nullptr;
+    if (g_abort.load(std::memory_order_relaxed)) {
+        reset_streaming_buffers();
+        return nullptr;
+    }
 
     try {
         // Hard stop near context limit; the model is responsible for
@@ -371,7 +528,10 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeNextToken(JNIEnv * env, jclass)
         // generations.
         if (g_position >= llama_n_ctx(g_ctx) - 4) {
             LOGW("context full, stopping generation");
-            if (!g_cached_chars.empty()) g_assistant_acc << g_cached_chars;
+            if (!g_cached_chars.empty()) {
+                g_assistant_acc << extract_utf8_chunk(g_cached_chars);
+                if (!g_cached_chars.empty()) g_assistant_acc << "\xEF\xBF\xBD";
+            }
             common_chat_msg done;
             done.role    = "assistant";
             done.content = g_assistant_acc.str();
@@ -384,7 +544,10 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeNextToken(JNIEnv * env, jclass)
         common_sampler_accept(g_sampler, tok, true);
 
         if (llama_vocab_is_eog(llama_model_get_vocab(g_model), tok)) {
-            if (!g_cached_chars.empty()) g_assistant_acc << g_cached_chars;
+            if (!g_cached_chars.empty()) {
+                g_assistant_acc << extract_utf8_chunk(g_cached_chars);
+                if (!g_cached_chars.empty()) g_assistant_acc << "\xEF\xBF\xBD";
+            }
             common_chat_msg done;
             done.role    = "assistant";
             // Save raw model output (including <think>...</think>). Since
@@ -402,29 +565,29 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeNextToken(JNIEnv * env, jclass)
         common_batch_add(g_batch, tok, g_position, {0}, true);
         if (llama_decode(g_ctx, g_batch) != 0) {
             LOGE("llama_decode failed for generated token");
+            reset_streaming_buffers();
             return nullptr;
         }
         g_position++;
 
         g_cached_chars += common_token_to_piece(g_ctx, tok);
-        if (is_valid_utf8(g_cached_chars)) {
-            std::string chunk = g_cached_chars;
+        std::string chunk = extract_utf8_chunk(g_cached_chars);
+        if (!chunk.empty()) {
             g_assistant_acc << chunk;
-            g_cached_chars.clear();
-            return env->NewStringUTF(chunk.c_str());
+            return to_jbyte_array(env, chunk);
         } else {
-            // Mid-codepoint — defer emit until we have complete bytes.
-            return env->NewStringUTF("");
+            // Incomplete trailing multi-byte UTF-8 sequence (1-3 bytes) — wait.
+            return to_jbyte_array(env, "");
         }
     } catch (const std::exception & e) {
         LOGE("nativeNextToken threw: %s", e.what());
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = std::string("Native exception: ") + e.what();
         reset_streaming_buffers();
         return nullptr;
     } catch (...) {
         LOGE("nativeNextToken threw unknown exception");
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = "Native exception (unknown type)";
         reset_streaming_buffers();
         return nullptr;
@@ -434,18 +597,23 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeNextToken(JNIEnv * env, jclass)
 extern "C" JNIEXPORT void JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeSetSystemPrompt(
         JNIEnv * env, jclass, jstring jprompt) {
-    if (jprompt == nullptr) {
-        g_system_prompt.clear();
-        return;
+    std::string prompt;
+    if (jprompt != nullptr) {
+        const char * p = env->GetStringUTFChars(jprompt, nullptr);
+        if (p != nullptr) {
+            prompt = p;
+            env->ReleaseStringUTFChars(jprompt, p);
+        }
     }
-    const char * p = env->GetStringUTFChars(jprompt, nullptr);
-    g_system_prompt = (p != nullptr) ? p : "";
-    if (p) env->ReleaseStringUTFChars(jprompt, p);
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    g_system_prompt = std::move(prompt);
     LOGI("system prompt set (%zu chars)", g_system_prompt.size());
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeResetConversation(JNIEnv *, jclass) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    g_abort.store(false, std::memory_order_relaxed);
     if (g_ctx)     llama_memory_clear(llama_get_memory(g_ctx), false);
     if (g_sampler) common_sampler_reset(g_sampler);
     g_chat_msgs.clear();
@@ -504,8 +672,6 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
         JNIEnv * env, jclass,
         jstring jprompt, jstring jattachments, jstring jtools) {
 
-    if (!g_ctx) { LOGE("nativeSubmitTurn: no model loaded"); return JNI_FALSE; }
-
     const char * cprompt = jprompt ? env->GetStringUTFChars(jprompt, nullptr) : "";
     const char * cattach = jattachments ? env->GetStringUTFChars(jattachments, nullptr) : "";
     const char * ctools  = jtools ? env->GetStringUTFChars(jtools, nullptr) : "";
@@ -516,7 +682,14 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
     if (jattachments && cattach)    env->ReleaseStringUTFChars(jattachments, cattach);
     if (jtools && ctools)           env->ReleaseStringUTFChars(jtools, ctools);
 
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    if (!g_ctx || !g_chat_tmpl || !g_sampler) {
+        LOGE("nativeSubmitTurn: no model loaded");
+        return JNI_FALSE;
+    }
+
     try {
+        g_abort.store(false, std::memory_order_relaxed);
         reset_streaming_buffers();
 
         // Append user msg only when there's actually a prompt — the
@@ -566,7 +739,7 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
         }
 
         llama_memory_clear(llama_get_memory(g_ctx), false);
-        if (g_sampler) common_sampler_reset(g_sampler);
+        common_sampler_reset(g_sampler);
         g_position = 0;
 
         const bool has_tmpl = common_chat_templates_was_explicit(g_chat_tmpl.get());
@@ -581,12 +754,17 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
         if ((int) tokens.size() >= n_ctx_max - 16) {
             LOGE("conversation history (%d tokens) exceeds context window (%d)",
                  (int) tokens.size(), n_ctx_max);
-            std::lock_guard<std::mutex> lock(g_log_mutex);
+            std::lock_guard<std::mutex> log_lock(g_log_mutex);
             g_last_error = "Conversation too long for the configured context size — open Settings and pick a larger context, or clear the chat.";
             return JNI_FALSE;
         }
 
         for (size_t i = 0; i < tokens.size(); i += BATCH_SIZE) {
+            if (g_abort.load(std::memory_order_relaxed)) {
+                LOGI("nativeSubmitTurn: aborted during prefill");
+                reset_streaming_buffers();
+                return JNI_FALSE;
+            }
             const int cur = std::min<int>(BATCH_SIZE, tokens.size() - i);
             common_batch_clear(g_batch);
             for (int j = 0; j < cur; j++) {
@@ -595,6 +773,7 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
             }
             if (llama_decode(g_ctx, g_batch) != 0) {
                 LOGE("llama_decode failed during prompt");
+                reset_streaming_buffers();
                 return JNI_FALSE;
             }
         }
@@ -602,13 +781,15 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
         return JNI_TRUE;
     } catch (const std::exception & e) {
         LOGE("nativeSubmitTurn threw: %s", e.what());
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = std::string("Native exception: ") + e.what();
+        reset_streaming_buffers();
         return JNI_FALSE;
     } catch (...) {
         LOGE("nativeSubmitTurn threw unknown exception");
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = "Native exception (unknown type)";
+        reset_streaming_buffers();
         return JNI_FALSE;
     }
 }
@@ -620,13 +801,14 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeSubmitTurn(
 // role="assistant". We re-parse that raw content through the chat
 // template's PEG parser and REPLACE the back entry with the structured
 // version (preserving content + populating tool_calls when present).
-// Returns a JSON string: {"content":"...","tool_calls":[{id,name,arguments},...]}.
-extern "C" JNIEXPORT jstring JNICALL
+// Returns UTF-8 JSON bytes: {"content":"...","tool_calls":[{id,name,arguments},...]}.
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_nomad_android_data_ai_LlamaBridge_nativeFinishTurnAndParse(JNIEnv * env, jclass) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
     try {
         if (g_chat_msgs.empty() || g_chat_msgs.back().role != "assistant") {
             // Nothing to parse — return a benign empty result.
-            return env->NewStringUTF("{\"content\":\"\",\"tool_calls\":[]}");
+            return to_jbyte_array(env, "{\"content\":\"\",\"tool_calls\":[]}");
         }
         const std::string raw = g_chat_msgs.back().content;
 
@@ -662,22 +844,24 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeFinishTurnAndParse(JNIEnv * env
             });
         }
         const std::string s = out.dump();
-        return env->NewStringUTF(s.c_str());
+        return to_jbyte_array(env, s);
     } catch (const std::exception & e) {
         LOGE("nativeFinishTurnAndParse threw: %s", e.what());
-        std::lock_guard<std::mutex> lock(g_log_mutex);
-        g_last_error = std::string("Native exception: ") + e.what();
+        {
+            std::lock_guard<std::mutex> log_lock(g_log_mutex);
+            g_last_error = std::string("Native exception: ") + e.what();
+        }
         // Fallback: return what raw content we have, no tool calls.
         nlohmann::json out;
         out["content"] = g_chat_msgs.empty() ? "" : g_chat_msgs.back().content;
         out["tool_calls"] = nlohmann::json::array();
         const std::string s = out.dump();
-        return env->NewStringUTF(s.c_str());
+        return to_jbyte_array(env, s);
     } catch (...) {
         LOGE("nativeFinishTurnAndParse threw unknown");
-        std::lock_guard<std::mutex> lock(g_log_mutex);
+        std::lock_guard<std::mutex> log_lock(g_log_mutex);
         g_last_error = "Native exception (unknown type)";
-        return env->NewStringUTF("{\"content\":\"\",\"tool_calls\":[]}");
+        return to_jbyte_array(env, "{\"content\":\"\",\"tool_calls\":[]}");
     }
 }
 
@@ -688,19 +872,24 @@ Java_com_nomad_android_data_ai_LlamaBridge_nativeAppendToolResult(
     const char * ccall    = jcallId ? env->GetStringUTFChars(jcallId, nullptr) : "";
     const char * cname    = jname    ? env->GetStringUTFChars(jname, nullptr)    : "";
     const char * ccontent = jcontent ? env->GetStringUTFChars(jcontent, nullptr) : "";
+    std::string callId  = ccall ? ccall : "";
+    std::string name    = cname ? cname : "";
+    std::string content = ccontent ? ccontent : "";
+    if (jcallId && ccall)       env->ReleaseStringUTFChars(jcallId, ccall);
+    if (jname && cname)         env->ReleaseStringUTFChars(jname, cname);
+    if (jcontent && ccontent)   env->ReleaseStringUTFChars(jcontent, ccontent);
+
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
     try {
         common_chat_msg msg;
         msg.role         = "tool";
-        msg.tool_call_id = ccall ? ccall : "";
-        msg.tool_name    = cname ? cname : "";
-        msg.content      = ccontent ? ccontent : "";
-        g_chat_msgs.push_back(msg);
+        msg.tool_call_id = std::move(callId);
+        msg.tool_name    = std::move(name);
+        msg.content      = std::move(content);
+        g_chat_msgs.push_back(std::move(msg));
     } catch (const std::exception & e) {
         LOGE("nativeAppendToolResult threw: %s", e.what());
     } catch (...) {
         LOGE("nativeAppendToolResult threw unknown");
     }
-    if (jcallId && ccall)       env->ReleaseStringUTFChars(jcallId, ccall);
-    if (jname && cname)         env->ReleaseStringUTFChars(jname, cname);
-    if (jcontent && ccontent)   env->ReleaseStringUTFChars(jcontent, ccontent);
 }

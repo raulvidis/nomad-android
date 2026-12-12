@@ -8,24 +8,26 @@ import javax.inject.Inject
  * default implementation delegates straight through.
  */
 interface LlamaBridgeHandle {
-    val isModelLoaded: Boolean
-    fun resetConversation()
-    fun setSystemPrompt(prompt: String)
+    suspend fun <T> withSession(block: suspend () -> T): T
+    suspend fun isModelLoaded(): Boolean
+    suspend fun resetConversation()
+    suspend fun setSystemPrompt(prompt: String)
     suspend fun submitTurn(prompt: String, attachmentsJson: String, toolsJson: String): Result<Unit>
     suspend fun streamTokens(onChunk: suspend (String) -> Unit): Result<Unit>
-    fun finishTurnAndParse(): LlamaBridge.ParsedTurn
-    fun appendToolResult(callId: String, name: String, content: String)
+    suspend fun finishTurnAndParse(): LlamaBridge.ParsedTurn
+    suspend fun appendToolResult(callId: String, name: String, content: String)
 }
 
 class DefaultLlamaBridgeHandle @Inject constructor() : LlamaBridgeHandle {
-    override val isModelLoaded: Boolean get() = LlamaBridge.isModelLoaded
-    override fun resetConversation() = LlamaBridge.resetConversation()
-    override fun setSystemPrompt(prompt: String) = LlamaBridge.setSystemPrompt(prompt)
+    override suspend fun <T> withSession(block: suspend () -> T): T = LlamaBridge.withSession(block)
+    override suspend fun isModelLoaded(): Boolean = LlamaBridge.isModelLoaded()
+    override suspend fun resetConversation() = LlamaBridge.resetConversation()
+    override suspend fun setSystemPrompt(prompt: String) = LlamaBridge.setSystemPrompt(prompt)
     override suspend fun submitTurn(prompt: String, attachmentsJson: String, toolsJson: String) =
         LlamaBridge.submitTurn(prompt, attachmentsJson, toolsJson)
     override suspend fun streamTokens(onChunk: suspend (String) -> Unit) =
         LlamaBridge.streamTokens(onChunk)
-    override fun finishTurnAndParse(): LlamaBridge.ParsedTurn = LlamaBridge.finishTurnAndParse()
-    override fun appendToolResult(callId: String, name: String, content: String) =
+    override suspend fun finishTurnAndParse(): LlamaBridge.ParsedTurn = LlamaBridge.finishTurnAndParse()
+    override suspend fun appendToolResult(callId: String, name: String, content: String) =
         LlamaBridge.appendToolResult(callId, name, content)
 }

@@ -5,9 +5,9 @@ import android.content.Context
 import android.os.Build
 import com.nomad.android.data.Result
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -93,13 +93,11 @@ class LlamaCppEngine(
         }
 
     override fun generateStream(prompt: String, context: List<String>, imagePath: String?): Flow<String> =
-        callbackFlow {
-            // Suspend until inference mutex is available — queued, not silently dropped.
-            inferenceMutex.lock()
-            try {
+        flow {
+            inferenceMutex.withLock {
                 val ensured = ensureLoaded()
                 if (ensured is Result.Error) {
-                    trySend(ensured.message)
+                    emit(ensured.message)
                 } else {
                     LlamaBridge.setSystemPrompt(SYSTEM_PROMPT)
                     LlamaBridge.resetConversation()
@@ -109,22 +107,16 @@ class LlamaCppEngine(
                         acc.append(chunk)
                         val (delta, newEmitted) = streamingClean(acc.toString(), emitted)
                         emitted = newEmitted
-                        if (delta.isNotEmpty()) trySend(delta)
+                        if (delta.isNotEmpty()) emit(delta)
                     }
                     // Flush any text held back by the tail guard (or never emitted
                     // because a think block was still open mid-stream).
                     val finalCleaned = stripThinking(acc.toString())
-                    if (emitted < finalCleaned.length) trySend(finalCleaned.substring(emitted))
-                    if (res.isFailure) trySend("AI generation error: ${res.exceptionOrNull()?.message}")
+                    if (emitted < finalCleaned.length) emit(finalCleaned.substring(emitted))
+                    if (res.isFailure) emit("AI generation error: ${res.exceptionOrNull()?.message}")
                 }
-            } finally {
-                // Unlock in finally to guarantee release even on cancellation.
-                // close() is implicit — callbackFlow closes the channel when the
-                // builder body returns (including via this finally).
-                inferenceMutex.unlock()
             }
-            awaitClose { /* mutex already released in finally above */ }
-        }
+        }.flowOn(Dispatchers.IO)
 
     override suspend fun isAvailable(): Boolean =
         LlamaBridge.isAvailable && getModelFile().let { it.exists() && it.length() > 1_000_000 }
@@ -156,8 +148,8 @@ class LlamaCppEngine(
         if (!LlamaBridge.isAvailable) {
             return Result.error("Native AI engine failed to load on this device.")
         }
-        if (LlamaBridge.isModelLoaded) return Result.success(Unit)
         val file = getModelFile()
+        if (LlamaBridge.isLoaded(file)) return Result.success(Unit)
         if (!file.exists()) {
             return Result.error(
                 "No AI model downloaded. Go to Settings and download ${modelVariant.displayName} to enable AI chat."

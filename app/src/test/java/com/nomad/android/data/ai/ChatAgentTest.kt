@@ -4,13 +4,21 @@ import app.cash.turbine.test
 import com.nomad.android.data.ai.tools.ChatToolRegistry
 import com.nomad.android.data.ai.tools.SearchKnowledgeBaseTool
 import com.nomad.android.data.ai.tools.ToolResult
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Collections
 
 /**
  * Drives [ChatAgent] with a scripted fake bridge: iteration 1 emits a tool call,
@@ -31,26 +39,50 @@ class ChatAgentTest {
 
     private class FakeBridge(
         private val turns: List<Turn>,
-        override val isModelLoaded: Boolean = true,
+        private val loaded: Boolean = true,
+        private val sessionLock: ReentrantSessionLock = ReentrantSessionLock(),
+        private val onStreamStart: (suspend () -> Unit)? = null,
     ) : LlamaBridgeHandle {
         data class Turn(val tokens: List<String>, val parsed: LlamaBridge.ParsedTurn)
 
         var iter = 0
         val appended = mutableListOf<Triple<String, String, String>>()
+        val events = Collections.synchronizedList(mutableListOf<String>())
 
-        override fun resetConversation() {}
-        override fun setSystemPrompt(prompt: String) {}
+        override suspend fun <T> withSession(block: suspend () -> T): T = sessionLock.withLock(block)
+        override suspend fun isModelLoaded(): Boolean = sessionLock.withFlowSafeLock { loaded }
+        override suspend fun resetConversation() = sessionLock.withFlowSafeLock { events += "reset" }
+        override suspend fun setSystemPrompt(prompt: String) = sessionLock.withFlowSafeLock { events += "sys" }
         override suspend fun submitTurn(prompt: String, attachmentsJson: String, toolsJson: String) =
-            Result.success(Unit)
+            sessionLock.withFlowSafeLock {
+                events += "submit"
+                Result.success(Unit)
+            }
 
-        override suspend fun streamTokens(onChunk: suspend (String) -> Unit): Result<Unit> {
-            turns[iter].tokens.forEach { onChunk(it) }
-            return Result.success(Unit)
+        override suspend fun streamTokens(onChunk: suspend (String) -> Unit): Result<Unit> =
+            sessionLock.withFlowSafeLock {
+                events += "stream-start"
+                onStreamStart?.invoke()
+                turns[iter].tokens.forEach { onChunk(it) }
+                events += "stream-end"
+                Result.success(Unit)
+            }
+
+        override suspend fun finishTurnAndParse(): LlamaBridge.ParsedTurn =
+            sessionLock.withFlowSafeLock {
+                events += "finish"
+                turns[iter++].parsed
+            }
+
+        override suspend fun appendToolResult(callId: String, name: String, content: String) {
+            sessionLock.withFlowSafeLock {
+                events += "tool-result"
+                appended.add(Triple(callId, name, content))
+            }
         }
 
-        override fun finishTurnAndParse(): LlamaBridge.ParsedTurn = turns[iter++].parsed
-        override fun appendToolResult(callId: String, name: String, content: String) {
-            appended.add(Triple(callId, name, content))
+        suspend fun simulateUnload() = sessionLock.withFlowSafeLock {
+            events += "unload"
         }
     }
 
@@ -101,11 +133,45 @@ class ChatAgentTest {
 
     @Test
     fun `agent reports model unavailable when no model is loaded`() = runTest {
-        val bridge = FakeBridge(emptyList(), isModelLoaded = false)
+        val bridge = FakeBridge(emptyList(), loaded = false)
         val agent = ChatAgent(bridge, registry)
         agent.run("hello").test {
             assertTrue(awaitItem() is AgentEvent.ModelUnavailable)
             awaitComplete()
         }
+    }
+
+    @Test
+    fun `agent holds session lock across turn so unload cannot interleave`() = runBlocking {
+        val inTurn = CompletableDeferred<Unit>()
+        val allowFinish = CompletableDeferred<Unit>()
+        val bridge = FakeBridge(
+            turns = listOf(
+                FakeBridge.Turn(
+                    tokens = listOf("Answer."),
+                    parsed = LlamaBridge.ParsedTurn("Answer.", emptyList()),
+                ),
+            ),
+            onStreamStart = {
+                inTurn.complete(Unit)
+                allowFinish.await()
+            },
+        )
+        val agent = ChatAgent(bridge, registry)
+
+        val turnJob = launch(Dispatchers.Default) { agent.run("hi").toList() }
+        inTurn.await()
+
+        val unloadJob = launch(Dispatchers.Default) { bridge.simulateUnload() }
+        delay(100)
+        // unload must not have run while the agent turn is mid-flight
+        assertTrue("unload interleaved mid-turn: ${bridge.events}", "unload" !in bridge.events)
+
+        allowFinish.complete(Unit)
+        withTimeout(5_000) {
+            turnJob.join()
+            unloadJob.join()
+        }
+        assertEquals("unload", bridge.events.last())
     }
 }

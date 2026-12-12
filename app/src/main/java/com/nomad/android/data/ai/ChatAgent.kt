@@ -47,89 +47,91 @@ class ChatAgent @Inject constructor(
 ) {
 
     fun run(userText: String): Flow<AgentEvent> = channelFlow {
-        if (!bridge.isModelLoaded) {
-            send(AgentEvent.ModelUnavailable)
-            return@channelFlow
+        bridge.withSession {
+            if (!bridge.isModelLoaded()) {
+                send(AgentEvent.ModelUnavailable)
+                return@withSession
+            }
+
+            // Each turn is self-contained: the ViewModel inlines prior history into the
+            // prompt (matching NOMAD's existing pattern), so reset native state per turn.
+            bridge.resetConversation()
+            bridge.setSystemPrompt(SYSTEM_PROMPT)
+            val toolsJson = registry.describeAsJson()
+            var prompt = userText
+            var iteration = 0
+
+            while (iteration < MAX_ITERATIONS) {
+                iteration++
+                send(AgentEvent.TurnStarted)
+
+                val submit = bridge.submitTurn(prompt, "", toolsJson)
+                if (submit.isFailure) {
+                    send(AgentEvent.Error(submit.exceptionOrNull()?.message ?: "model submit failed"))
+                    return@withSession
+                }
+
+                val acc = StringBuilder()
+                var prevThinking = ""
+                var prevAnswer = ""
+                val stream = bridge.streamTokens { chunk ->
+                    acc.append(chunk)
+                    val (thinking, answerRaw) = ThinkingParser.split(acc.toString())
+                    if (thinking.length != prevThinking.length) {
+                        prevThinking = thinking
+                        send(AgentEvent.ThinkingDelta(thinking))
+                    }
+                    val answer = ThinkingParser.stripToolMarkup(answerRaw)
+                    if (answer != prevAnswer) {
+                        prevAnswer = answer
+                        send(AgentEvent.AnswerDelta(answer))
+                    }
+                }
+                if (stream.isFailure) {
+                    send(AgentEvent.Error(stream.exceptionOrNull()?.message ?: "token stream failed"))
+                    return@withSession
+                }
+
+                val parsed = bridge.finishTurnAndParse()
+                val (thinkingFinal, answerFinalRaw) = ThinkingParser.split(acc.toString())
+                var toolCalls = parsed.toolCalls
+                var answerFinal = ThinkingParser.stripToolMarkup(answerFinalRaw)
+
+                // Hedge: if the native parser found no calls, salvage improvised <function> XML.
+                if (toolCalls.isEmpty()) {
+                    val (stripped, salvaged) = ToolCallSalvage.parse(answerFinalRaw)
+                    if (salvaged.isNotEmpty()) {
+                        toolCalls = salvaged
+                        answerFinal = ThinkingParser.stripToolMarkup(stripped)
+                    }
+                }
+
+                if (toolCalls.isEmpty()) {
+                    val finalAnswer = answerFinal.ifBlank { ThinkingParser.stripToolMarkup(parsed.content) }
+                    send(AgentEvent.Finished(finalAnswer, thinkingFinal))
+                    return@withSession
+                }
+
+                for (call in toolCalls) {
+                    if (!isActive) return@withSession
+                    send(AgentEvent.ToolCallStarted(call.id, call.name, call.arguments))
+                    val start = System.currentTimeMillis()
+                    val result: ToolResult = registry.execute(call.name, call.arguments)
+                    val durationMs = System.currentTimeMillis() - start
+                    send(AgentEvent.ToolCallFinished(call.id, call.name, call.arguments, result, durationMs))
+                    bridge.appendToolResult(call.id, call.name, result.toModelString())
+                }
+                prompt = "" // continue from the appended tool results
+            }
+
+            send(
+                AgentEvent.Finished(
+                    answer = "",
+                    thinking = "",
+                    cappedNote = "Stopped after $MAX_ITERATIONS tool iterations.",
+                ),
+            )
         }
-
-        // Each turn is self-contained: the ViewModel inlines prior history into the
-        // prompt (matching NOMAD's existing pattern), so reset native state per turn.
-        bridge.resetConversation()
-        bridge.setSystemPrompt(SYSTEM_PROMPT)
-        val toolsJson = registry.describeAsJson()
-        var prompt = userText
-        var iteration = 0
-
-        while (iteration < MAX_ITERATIONS) {
-            iteration++
-            send(AgentEvent.TurnStarted)
-
-            val submit = bridge.submitTurn(prompt, "", toolsJson)
-            if (submit.isFailure) {
-                send(AgentEvent.Error(submit.exceptionOrNull()?.message ?: "model submit failed"))
-                return@channelFlow
-            }
-
-            val acc = StringBuilder()
-            var prevThinking = ""
-            var prevAnswer = ""
-            val stream = bridge.streamTokens { chunk ->
-                acc.append(chunk)
-                val (thinking, answerRaw) = ThinkingParser.split(acc.toString())
-                if (thinking.length != prevThinking.length) {
-                    prevThinking = thinking
-                    send(AgentEvent.ThinkingDelta(thinking))
-                }
-                val answer = ThinkingParser.stripToolMarkup(answerRaw)
-                if (answer != prevAnswer) {
-                    prevAnswer = answer
-                    send(AgentEvent.AnswerDelta(answer))
-                }
-            }
-            if (stream.isFailure) {
-                send(AgentEvent.Error(stream.exceptionOrNull()?.message ?: "token stream failed"))
-                return@channelFlow
-            }
-
-            val parsed = bridge.finishTurnAndParse()
-            val (thinkingFinal, answerFinalRaw) = ThinkingParser.split(acc.toString())
-            var toolCalls = parsed.toolCalls
-            var answerFinal = ThinkingParser.stripToolMarkup(answerFinalRaw)
-
-            // Hedge: if the native parser found no calls, salvage improvised <function> XML.
-            if (toolCalls.isEmpty()) {
-                val (stripped, salvaged) = ToolCallSalvage.parse(answerFinalRaw)
-                if (salvaged.isNotEmpty()) {
-                    toolCalls = salvaged
-                    answerFinal = ThinkingParser.stripToolMarkup(stripped)
-                }
-            }
-
-            if (toolCalls.isEmpty()) {
-                val finalAnswer = answerFinal.ifBlank { ThinkingParser.stripToolMarkup(parsed.content) }
-                send(AgentEvent.Finished(finalAnswer, thinkingFinal))
-                return@channelFlow
-            }
-
-            for (call in toolCalls) {
-                if (!isActive) return@channelFlow
-                send(AgentEvent.ToolCallStarted(call.id, call.name, call.arguments))
-                val start = System.currentTimeMillis()
-                val result: ToolResult = registry.execute(call.name, call.arguments)
-                val durationMs = System.currentTimeMillis() - start
-                send(AgentEvent.ToolCallFinished(call.id, call.name, call.arguments, result, durationMs))
-                bridge.appendToolResult(call.id, call.name, result.toModelString())
-            }
-            prompt = "" // continue from the appended tool results
-        }
-
-        send(
-            AgentEvent.Finished(
-                answer = "",
-                thinking = "",
-                cappedNote = "Stopped after $MAX_ITERATIONS tool iterations.",
-            ),
-        )
     }.flowOn(Dispatchers.Default) // keep JNI parse + tool execution off the main thread
 
     companion object {
