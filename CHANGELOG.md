@@ -4,11 +4,34 @@ All notable changes to this project are documented here. Format is loosely based
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-12
+
+### Added
+- Location: `LocationForegroundService` (`foregroundServiceType="location"`) so continuous GPS route recording survives backgrounding and screen-off.
+- Maps: offline-first tile serving via `OfflineTileInterceptor` serving downloaded MBTiles locally by default, with an explicit user toggle for online tiles.
+- Content: `PackStatus.COMING_SOON` status for unimplemented knowledge/map packs so they display honestly as disabled instead of running simulated downloads.
+- Chat: session switcher / new-session controls in `ChatContent` and inline dismissible AI error banners instead of replacing the entire screen.
+- Knowledge: favorite toggle wired on article cards and detail views; Settings gear button in `TerminalStatusBar` wired to Settings navigation.
+
 ### Changed
-- chat: removed the Fast/Balanced/Deep thinking-power selector and the All/First Aid/Navigation filter chips — both were UI-only and never affected inference; the Compact button remains (now a standard terminal button)
-- chat: reasoning ("thinking") blocks are now collapsible and collapsed by default, including while streaming; tap the ▶ THINKING… header to watch live reasoning
-- chat: auto-scroll now smoothly follows the last line while streaming (including an expanded thinking block) and only disengages on a real user drag
-- chat: rewritten system prompt — emergency-first ordering, numbered steps, ~150-word cap, no invented dosages/identifications, and an explicit instruction to keep internal reasoning short (mitigates minute-long thinking spirals on reasoning models like Qwen); the direct (non-agent) engine path now shares the same rules
+- Chat: reasoning ("thinking") blocks are now collapsible and collapsed by default, including while streaming; tap the ▶ THINKING… header to watch live reasoning.
+- Chat: auto-scroll now smoothly follows the last line while streaming (including an expanded thinking block) and only disengages on a real user drag.
+- Chat: rewritten system prompt — emergency-first ordering, numbered steps, ~150-word cap, no invented dosages/identifications, and an explicit instruction to keep internal reasoning short (mitigates minute-long thinking spirals on reasoning models like Qwen); the direct (non-agent) engine path now shares the same rules.
+- Models: RAM-aware `recommendedVariant` selection now picks the largest model that fits in ~80% of device RAM instead of always returning MiniCPM5-1B (#77).
+- Native: dropped static `+i8mm` from `GGML_CPU_ARM_ARCH` (`armv8.2-a+dotprod+fp16`) to prevent `SIGILL` crashes on armv8.2 devices without i8mm.
+- Maps: `OfflineTileManager` now uses a bounded `tileRegionIndex` for O(1) `getTile()` lookups (#77), configurable tile URL template with rate-limiting/backoff on 429/503, WAL mode, and lazy `Sequence<TileCoord>` iteration with analytic tile-count caps in `TileCalculator`.
+- Settings & Onboarding: replaced hardcoded `VER: 4.0.2-OMEGA` with `BuildConfig.VERSION_NAME`, honest download status/progress for AI models and `COMING_SOON` packs, and moved storage/pack I/O off the main thread.
+
+### Fixed
+- Native & AI: synchronized all JNI entry points with `std::mutex` and Kotlin `Mutex` (with reentrant session locking) to eliminate native data races and `unload()`/`switchModel()` interleaving; replaced JNI `NewStringUTF` with UTF-8 byte-array decoding to prevent 4-byte emoji/UTF-8 aborts; handled invalid UTF-8 byte sequences with `U+FFFD` instead of stalling; wired `llama_set_abort_callback` for prefill/decode cancellation; removed `ReentrantReadWriteLock` across suspend calls in `AIEngineManager`; replaced hanging `callbackFlow` in `LlamaCppEngine.generateStream()` and verified loaded file path in `ensureLoaded()`; rethrew `CancellationException` in `ChatToolRegistry`; stopped `GgufMetadata` from rejecting valid GGUFs that omit optional `general.name`.
+- Chat: surfaced agent iteration cap note (`cappedNote`) when hitting `MAX_ITERATIONS` (#74); fixed duplicate `LazyColumn` key (`id = 0`) crash on user/compacted messages; moved `ChatTurnReducer` state reads inside `_uiState.update`.
+- Database & Location: rethrew `CancellationException` in `Result.runCatching`, `LocationRepository`, and `LocationTrackerService`; sanitized orphaned `location_snapshots.routeId` values in `MIGRATION_5_6` to prevent FK migration crashes; fixed `beginRoute()`/`endRoute()` FK ordering race, input validation, and haversine clamping; added 20s timeout and leak-safe listener cleanup on one-shot location requests (#77); checked runtime location permissions and Play Services availability with `LocationManager` fallback; escaped SQL `LIKE` wildcards in `NoteDao`/`NoteRepository`.
+- Maps & Content: moved `OfflineTileManager.createRegion()` off the main thread (#76) and removed dead main-thread tile-list computation in `MapsViewModel.startDownload()` (#75); forwarded Activity lifecycle events to `MapView`, cancelled active track collectors cleanly, fixed location permission check (`any`), and surfaced map errors in UI; hardened `DownloadService` (`ServiceCompat.startForeground` + `onTimeout`), download preflight validation, `StatFs` space checks, byte-count & GGUF magic header verification, cooperative cancellation, and `sanitizePath()` root-dir rejection; switched `KnowledgePackLoader` to direct `R.raw.survival_content` so release resource shrinking cannot strip it.
+- UI & Navigation: fixed `EmergencyScreen` `rememberSaveable` crash on rotation/process death; fixed `NotesViewModel` collector leaks, `NoteEditorScreen` save-before-back (`BackHandler`) and delete ID handling, `NotesScreen` back-stack `popUpTo`, and typed `NavHost` `noteId` argument; kept `KnowledgeScreen` search/category controls visible on empty results and moved bundled content loading to `Dispatchers.IO`; prevented cold-start onboarding flash and drove `isAiOnline` from actual AI readiness in `NomadApp`; fixed `OnboardingScreen` boot-sequence typing bug and `TerminalCard` accent bar height.
+
+### Removed
+- Chat: removed the Fast/Balanced/Deep thinking-power selector, All/First Aid/Navigation filter chips, and dead image-attachment UI (text-only LLM).
+- UI & Power: removed permanent `FLAG_KEEP_SCREEN_ON` from `MainActivity`, fake `[ SIGNAL MONITOR ]` and `SYSTEM LOG` from `SettingsScreen`, hardcoded fake `recentActivity` from `DashboardScreen`, and `ZimMockSearch` from production search paths in `KiwixManager`.
 
 ## [1.1.1] - 2026-07-16
 
