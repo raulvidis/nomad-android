@@ -30,12 +30,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timeline
@@ -46,6 +48,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,12 +64,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nomad.android.R
 import com.nomad.android.data.local.entity.LocationSavedPointEntity
 import com.nomad.android.data.local.entity.LocationSnapshotEntity
 import com.nomad.android.data.local.entity.TrackRouteEntity
 import com.nomad.android.data.maps.OfflineRegion
+import com.nomad.android.data.maps.OfflineTileInterceptor
+import com.nomad.android.data.maps.OfflineTileManager
 import com.nomad.android.ui.theme.TertiaryAmber
 import com.nomad.android.ui.theme.BackgroundDark
 import com.nomad.android.ui.theme.TerminalDanger
@@ -80,8 +88,11 @@ import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.Style
+import org.maplibre.android.module.http.HttpRequestUtil
+import org.maplibre.android.style.layers.BackgroundLayer
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.RasterSource
@@ -100,6 +111,11 @@ private val SpaceGroteskSemiBold = androidx.compose.ui.text.font.FontFamily(
 private val SpaceGroteskRegular = androidx.compose.ui.text.font.FontFamily(
     androidx.compose.ui.text.font.Font(R.font.space_grotesk_regular, FontWeight.Normal),
 )
+
+private const val SOURCE_BASE_TILES = "base-tiles-source"
+private const val SOURCE_OFFLINE_GRID = "offline-grid-source"
+private const val LAYER_BACKGROUND = "offline-bg-layer"
+private const val LAYER_BASE = "base-layer"
 
 private const val SOURCE_POSITION = "source-position"
 private const val SOURCE_SAVED_POINTS = "source-saved-points"
@@ -123,7 +139,7 @@ fun MapsScreen(
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { permissions ->
-        val granted = permissions.values.all { it }
+        val granted = permissions.values.any { it }
         viewModel.setLocationPermissionGranted(granted)
     }
 
@@ -134,6 +150,16 @@ fun MapsScreen(
 
         CoordinatesOverlay(data = uiState.data)
 
+        uiState.error?.let { errorMsg ->
+            MapErrorBanner(
+                message = errorMsg,
+                onDismiss = { viewModel.clearError() },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 64.dp, start = 12.dp, end = 12.dp),
+            )
+        }
+
         MapControlsOverlay(
             data = uiState.data,
             onAutoCenter = { viewModel.toggleAutoCenter() },
@@ -141,6 +167,7 @@ fun MapsScreen(
             onSavedPoints = { viewModel.toggleSavedPanel() },
             onRegions = { viewModel.toggleRegionList() },
             onRoutes = { viewModel.toggleRoutesPanel() },
+            onToggleOnlineTiles = { viewModel.toggleOnlineTiles() },
             onToggleTracking = {
                 if (uiState.data.isTracking) viewModel.stopTracking()
                 else viewModel.startTracking()
@@ -221,22 +248,57 @@ private fun MapViewContainer(
     viewModel: MapsViewModel,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val mapViewRef = remember { mutableStateOf<MapView?>(null) }
     val mapLibreMapRef = remember { mutableStateOf<MapLibreMap?>(null) }
     val overlaySources = remember { mutableStateOf<Map<String, GeoJsonSource>?>(null) }
     val lastAnimatedLocation = remember { mutableStateOf<LatLng?>(null) }
+    val appliedStyleKey = remember { mutableStateOf<Pair<Boolean, Boolean>?>(null) }
+
+    val hasOfflineRegions = data.downloadedRegions.isNotEmpty()
+    val desiredStyleKey = data.useOnlineTiles to hasOfflineRegions
 
     remember {
         MapLibre.getInstance(context)
+        HttpRequestUtil.setOkHttpClient(viewModel.mapHttpClient)
         true
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            val mv = mapViewRef.value ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_START -> mv.onStart()
+                Lifecycle.Event.ON_RESUME -> mv.onResume()
+                Lifecycle.Event.ON_PAUSE -> mv.onPause()
+                Lifecycle.Event.ON_STOP -> mv.onStop()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             mapViewRef.value?.onPause()
             mapViewRef.value?.onStop()
             mapViewRef.value?.onDestroy()
+            mapViewRef.value = null
+            mapLibreMapRef.value = null
+            overlaySources.value = null
         }
+    }
+
+    LaunchedEffect(desiredStyleKey) {
+        val map = mapLibreMapRef.value ?: return@LaunchedEffect
+        if (appliedStyleKey.value == desiredStyleKey) return@LaunchedEffect
+        appliedStyleKey.value = desiredStyleKey
+        applyMapStyle(
+            map = map,
+            useOnlineTiles = desiredStyleKey.first,
+            hasOfflineRegions = desiredStyleKey.second,
+            setInitialCamera = false,
+            data = data,
+            onOverlaysReady = { overlaySources.value = it },
+        )
     }
 
     AndroidView(
@@ -253,96 +315,30 @@ private fun MapViewContainer(
                 map.uiSettings.isLogoEnabled = false
                 map.uiSettings.isAttributionEnabled = false
 
-                val tileSet = TileSet("tileset", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
-                val styleBuilder = Style.Builder()
-                    .withSource(RasterSource("osm-source", tileSet))
-                    .withLayer(RasterLayer("osm-layer", "osm-source"))
-
-                map.setStyle(styleBuilder) {
-                    val initialPos = if (data.currentLatitude != null && data.currentLongitude != null) {
-                        CameraPosition.Builder()
-                            .target(LatLng(data.currentLatitude, data.currentLongitude))
-                            .zoom(12.0)
-                            .build()
-                    } else {
-                        CameraPosition.Builder()
-                            .target(LatLng(48.8566, 2.3522))
-                            .zoom(4.0)
-                            .build()
-                    }
-                    map.cameraPosition = initialPos
-
-                    val posSource = GeoJsonSource(SOURCE_POSITION)
-                    val savedPointsSource = GeoJsonSource(SOURCE_SAVED_POINTS)
-                    val activeTrackSource = GeoJsonSource(SOURCE_ACTIVE_TRACK)
-                    val trackbackSource = GeoJsonSource(SOURCE_TRACKBACK)
-                    val displayedRouteSource = GeoJsonSource(SOURCE_DISPLAYED_ROUTE)
-
-                    it.addSource(posSource)
-                    it.addSource(savedPointsSource)
-                    it.addSource(activeTrackSource)
-                    it.addSource(trackbackSource)
-                    it.addSource(displayedRouteSource)
-
-                    it.addLayerAbove(CircleLayer(LAYER_POSITION_RING, SOURCE_POSITION)
-                        .withProperties(
-                            org.maplibre.android.style.layers.PropertyFactory.circleRadius(14f),
-                            org.maplibre.android.style.layers.PropertyFactory.circleColor(Color.parseColor("#1A00FF41")),
-                            org.maplibre.android.style.layers.PropertyFactory.circleOpacity(0.6f),
-                        ), "osm-layer")
-                    it.addLayerAbove(CircleLayer(LAYER_POSITION, SOURCE_POSITION)
-                        .withProperties(
-                            org.maplibre.android.style.layers.PropertyFactory.circleRadius(6f),
-                            org.maplibre.android.style.layers.PropertyFactory.circleColor(Color.parseColor("#00FF41")),
-                            org.maplibre.android.style.layers.PropertyFactory.circleOpacity(0.9f),
-                        ), LAYER_POSITION_RING)
-                    it.addLayerAbove(CircleLayer(LAYER_SAVED_POINTS, SOURCE_SAVED_POINTS)
-                        .withProperties(
-                            org.maplibre.android.style.layers.PropertyFactory.circleRadius(5f),
-                            org.maplibre.android.style.layers.PropertyFactory.circleColor(Color.parseColor("#FFBA3F")),
-                            org.maplibre.android.style.layers.PropertyFactory.circleOpacity(0.85f),
-                        ), LAYER_POSITION)
-                    it.addLayerAbove(LineLayer(LAYER_ACTIVE_TRACK, SOURCE_ACTIVE_TRACK)
-                        .withProperties(
-                            org.maplibre.android.style.layers.PropertyFactory.lineColor(Color.parseColor("#00FF41")),
-                            org.maplibre.android.style.layers.PropertyFactory.lineWidth(3f),
-                            org.maplibre.android.style.layers.PropertyFactory.lineOpacity(0.8f),
-                        ), LAYER_SAVED_POINTS)
-                    it.addLayerAbove(LineLayer(LAYER_TRACKBACK, SOURCE_TRACKBACK)
-                        .withProperties(
-                            org.maplibre.android.style.layers.PropertyFactory.lineColor(Color.parseColor("#00E639")),
-                            org.maplibre.android.style.layers.PropertyFactory.lineWidth(2f),
-                            org.maplibre.android.style.layers.PropertyFactory.lineOpacity(0.5f),
-                            org.maplibre.android.style.layers.PropertyFactory.lineDasharray(arrayOf(0.5f, 1.5f)),
-                        ), LAYER_ACTIVE_TRACK)
-                    it.addLayerAbove(LineLayer(LAYER_DISPLAYED_ROUTE, SOURCE_DISPLAYED_ROUTE)
-                        .withProperties(
-                            org.maplibre.android.style.layers.PropertyFactory.lineColor(Color.parseColor("#00E639")),
-                            org.maplibre.android.style.layers.PropertyFactory.lineWidth(2f),
-                            org.maplibre.android.style.layers.PropertyFactory.lineOpacity(0.4f),
-                        ), LAYER_TRACKBACK)
-
-                    overlaySources.value = mapOf(
-                        SOURCE_POSITION to posSource,
-                        SOURCE_SAVED_POINTS to savedPointsSource,
-                        SOURCE_ACTIVE_TRACK to activeTrackSource,
-                        SOURCE_TRACKBACK to trackbackSource,
-                        SOURCE_DISPLAYED_ROUTE to displayedRouteSource,
-                    )
-
-                    map.addOnCameraIdleListener {
-                        try {
-                            val bounds = map.projection.visibleRegion.latLngBounds
-                            viewModel.updateCameraBounds(
-                                north = bounds.latitudeNorth,
-                                south = bounds.latitudeSouth,
-                                east = bounds.longitudeEast,
-                                west = bounds.longitudeWest,
-                            )
-                        } catch (_: Exception) {
+                val initialKey = data.useOnlineTiles to data.downloadedRegions.isNotEmpty()
+                appliedStyleKey.value = initialKey
+                applyMapStyle(
+                    map = map,
+                    useOnlineTiles = initialKey.first,
+                    hasOfflineRegions = initialKey.second,
+                    setInitialCamera = true,
+                    data = data,
+                    onOverlaysReady = { sources ->
+                        overlaySources.value = sources
+                        map.addOnCameraIdleListener {
+                            try {
+                                val bounds = map.projection.visibleRegion.latLngBounds
+                                viewModel.updateCameraBounds(
+                                    north = bounds.latitudeNorth,
+                                    south = bounds.latitudeSouth,
+                                    east = bounds.longitudeEast,
+                                    west = bounds.longitudeWest,
+                                )
+                            } catch (_: Exception) {
+                            }
                         }
-                    }
-                }
+                    },
+                )
             }
             mv
         },
@@ -375,6 +371,199 @@ private fun MapViewContainer(
             updateDisplayedRouteOverlay(sources[SOURCE_DISPLAYED_ROUTE], data.displayedRoutePoints)
         }
     )
+}
+
+private fun buildOfflineGridFeatures(): FeatureCollection {
+    val features = mutableListOf<Feature>()
+    // Tactical lat/lon graticule every 10 degrees for offline blank-map fallback
+    for (lon in -180..180 step 10) {
+        features.add(
+            Feature.fromGeometry(
+                LineString.fromLngLats(
+                    listOf(Point.fromLngLat(lon.toDouble(), -85.0), Point.fromLngLat(lon.toDouble(), 85.0))
+                )
+            )
+        )
+    }
+    for (lat in -80..80 step 10) {
+        features.add(
+            Feature.fromGeometry(
+                LineString.fromLngLats(
+                    listOf(Point.fromLngLat(-180.0, lat.toDouble()), Point.fromLngLat(180.0, lat.toDouble()))
+                )
+            )
+        )
+    }
+    return FeatureCollection.fromFeatures(features)
+}
+
+private fun buildStyleBuilder(
+    useOnlineTiles: Boolean,
+    hasOfflineRegions: Boolean,
+): Style.Builder {
+    val bgLayer = BackgroundLayer(LAYER_BACKGROUND).withProperties(
+        PropertyFactory.backgroundColor(Color.parseColor("#0A0F0A"))
+    )
+    return when {
+        useOnlineTiles -> {
+            val tileSet = TileSet("tileset", OfflineTileManager.DEFAULT_TILE_URL_TEMPLATE)
+            Style.Builder()
+                .withLayer(bgLayer)
+                .withSource(RasterSource(SOURCE_BASE_TILES, tileSet))
+                .withLayerAbove(RasterLayer(LAYER_BASE, SOURCE_BASE_TILES), LAYER_BACKGROUND)
+        }
+        hasOfflineRegions -> {
+            val tileSet = TileSet("tileset", OfflineTileInterceptor.OFFLINE_TILE_URL_TEMPLATE)
+            Style.Builder()
+                .withLayer(bgLayer)
+                .withSource(RasterSource(SOURCE_BASE_TILES, tileSet))
+                .withLayerAbove(RasterLayer(LAYER_BASE, SOURCE_BASE_TILES), LAYER_BACKGROUND)
+        }
+        else -> {
+            Style.Builder()
+                .withLayer(bgLayer)
+                .withSource(GeoJsonSource(SOURCE_OFFLINE_GRID, buildOfflineGridFeatures()))
+                .withLayerAbove(
+                    LineLayer(LAYER_BASE, SOURCE_OFFLINE_GRID).withProperties(
+                        PropertyFactory.lineColor(Color.parseColor("#1A00FF41")),
+                        PropertyFactory.lineWidth(1f),
+                    ),
+                    LAYER_BACKGROUND,
+                )
+        }
+    }
+}
+
+private fun applyMapStyle(
+    map: MapLibreMap,
+    useOnlineTiles: Boolean,
+    hasOfflineRegions: Boolean,
+    setInitialCamera: Boolean,
+    data: MapsData,
+    onOverlaysReady: (Map<String, GeoJsonSource>) -> Unit,
+) {
+    val styleBuilder = buildStyleBuilder(useOnlineTiles, hasOfflineRegions)
+    map.setStyle(styleBuilder) { style ->
+        if (setInitialCamera) {
+            val initialPos = if (data.currentLatitude != null && data.currentLongitude != null) {
+                CameraPosition.Builder()
+                    .target(LatLng(data.currentLatitude, data.currentLongitude))
+                    .zoom(12.0)
+                    .build()
+            } else {
+                CameraPosition.Builder()
+                    .target(LatLng(48.8566, 2.3522))
+                    .zoom(4.0)
+                    .build()
+            }
+            map.cameraPosition = initialPos
+        }
+
+        val posSource = GeoJsonSource(SOURCE_POSITION)
+        val savedPointsSource = GeoJsonSource(SOURCE_SAVED_POINTS)
+        val activeTrackSource = GeoJsonSource(SOURCE_ACTIVE_TRACK)
+        val trackbackSource = GeoJsonSource(SOURCE_TRACKBACK)
+        val displayedRouteSource = GeoJsonSource(SOURCE_DISPLAYED_ROUTE)
+
+        style.addSource(posSource)
+        style.addSource(savedPointsSource)
+        style.addSource(activeTrackSource)
+        style.addSource(trackbackSource)
+        style.addSource(displayedRouteSource)
+
+        style.addLayerAbove(
+            CircleLayer(LAYER_POSITION_RING, SOURCE_POSITION).withProperties(
+                PropertyFactory.circleRadius(14f),
+                PropertyFactory.circleColor(Color.parseColor("#1A00FF41")),
+                PropertyFactory.circleOpacity(0.6f),
+            ),
+            LAYER_BASE,
+        )
+        style.addLayerAbove(
+            CircleLayer(LAYER_POSITION, SOURCE_POSITION).withProperties(
+                PropertyFactory.circleRadius(6f),
+                PropertyFactory.circleColor(Color.parseColor("#00FF41")),
+                PropertyFactory.circleOpacity(0.9f),
+            ),
+            LAYER_POSITION_RING,
+        )
+        style.addLayerAbove(
+            CircleLayer(LAYER_SAVED_POINTS, SOURCE_SAVED_POINTS).withProperties(
+                PropertyFactory.circleRadius(5f),
+                PropertyFactory.circleColor(Color.parseColor("#FFBA3F")),
+                PropertyFactory.circleOpacity(0.85f),
+            ),
+            LAYER_POSITION,
+        )
+        style.addLayerAbove(
+            LineLayer(LAYER_ACTIVE_TRACK, SOURCE_ACTIVE_TRACK).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#00FF41")),
+                PropertyFactory.lineWidth(3f),
+                PropertyFactory.lineOpacity(0.8f),
+            ),
+            LAYER_SAVED_POINTS,
+        )
+        style.addLayerAbove(
+            LineLayer(LAYER_TRACKBACK, SOURCE_TRACKBACK).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#00E639")),
+                PropertyFactory.lineWidth(2f),
+                PropertyFactory.lineOpacity(0.5f),
+                PropertyFactory.lineDasharray(arrayOf(0.5f, 1.5f)),
+            ),
+            LAYER_ACTIVE_TRACK,
+        )
+        style.addLayerAbove(
+            LineLayer(LAYER_DISPLAYED_ROUTE, SOURCE_DISPLAYED_ROUTE).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#00E639")),
+                PropertyFactory.lineWidth(2f),
+                PropertyFactory.lineOpacity(0.4f),
+            ),
+            LAYER_TRACKBACK,
+        )
+
+        val sources = mapOf(
+            SOURCE_POSITION to posSource,
+            SOURCE_SAVED_POINTS to savedPointsSource,
+            SOURCE_ACTIVE_TRACK to activeTrackSource,
+            SOURCE_TRACKBACK to trackbackSource,
+            SOURCE_DISPLAYED_ROUTE to displayedRouteSource,
+        )
+        onOverlaysReady(sources)
+    }
+}
+
+@Composable
+private fun MapErrorBanner(
+    message: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(BackgroundDark.copy(alpha = 0.92f), RoundedCornerShape(0.dp))
+            .border(2.dp, TerminalDanger, RoundedCornerShape(0.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = message,
+            color = TerminalDanger,
+            fontFamily = SpaceGroteskRegular,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "Dismiss error",
+            tint = TerminalDanger,
+            modifier = Modifier
+                .size(18.dp)
+                .clickable(onClick = onDismiss),
+        )
+    }
 }
 
 private fun updateSavedPointsOverlay(source: GeoJsonSource?, points: List<LocationSavedPointEntity>) {
@@ -453,6 +642,13 @@ private fun CoordinatesOverlay(data: MapsData) {
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (data.useOnlineTiles) "ONLINE" else "OFFLINE",
+                    color = if (data.useOnlineTiles) TertiaryAmber else PhosphorGreenDim,
+                    fontFamily = SpaceGroteskSemiBold,
+                    fontSize = 10.sp,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
                 if (data.isTracking) {
                     Box(
                         modifier = Modifier
@@ -509,6 +705,7 @@ private fun MapControlsOverlay(
     onSavedPoints: () -> Unit,
     onRegions: () -> Unit,
     onRoutes: () -> Unit,
+    onToggleOnlineTiles: () -> Unit,
     onToggleTracking: () -> Unit,
     onSaveLocation: () -> Unit,
     onTrackback: () -> Unit,
@@ -640,6 +837,17 @@ private fun MapControlsOverlay(
                     )
                 },
                 onClick = onRoutes,
+            )
+            MapControlButton(
+                icon = {
+                    Icon(
+                        if (data.useOnlineTiles) Icons.Filled.Public else Icons.Filled.CloudOff,
+                        contentDescription = if (data.useOnlineTiles) "Online Tiles Enabled" else "Offline Mode",
+                        tint = if (data.useOnlineTiles) TertiaryAmber else PhosphorGreenDim,
+                        modifier = Modifier.size(20.dp),
+                    )
+                },
+                onClick = onToggleOnlineTiles,
             )
         }
     }

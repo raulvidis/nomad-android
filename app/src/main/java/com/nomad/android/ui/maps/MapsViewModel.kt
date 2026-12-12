@@ -12,6 +12,7 @@ import com.nomad.android.data.repository.LocationRepository
 import com.nomad.android.data.repository.MapsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,8 +20,10 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import javax.inject.Inject
 import kotlin.collections.emptyList
+import com.nomad.android.data.maps.OfflineTileInterceptor
 
 data class MapsData(
     val isMapInitialized: Boolean = false,
@@ -53,6 +56,7 @@ data class MapsData(
     val displayedRoutePoints: List<com.nomad.android.data.local.entity.LocationSnapshotEntity> = emptyList(),
     val isTrackback: Boolean = false,
     val showSaveLocationDialog: Boolean = false,
+    val useOnlineTiles: Boolean = false,
 )
 
 data class MapsUiState(
@@ -66,6 +70,7 @@ class MapsViewModel @Inject constructor(
     private val mapsRepository: MapsRepository,
     private val locationRepository: LocationRepository,
     private val offlineTileManager: OfflineTileManager,
+    private val okHttpClient: OkHttpClient,
     application: Application
 ) : ViewModel() {
 
@@ -73,13 +78,34 @@ class MapsViewModel @Inject constructor(
     val uiState: StateFlow<MapsUiState> = _uiState.asStateFlow()
 
     private val _locationPermissionGranted = MutableStateFlow(false)
+    private var activeTrackJob: Job? = null
+
+    /**
+     * OkHttpClient wired with [OfflineTileInterceptor] for MapLibre.
+     * Serves local MBTiles offline and blocks external tile requests unless
+     * [MapsData.useOnlineTiles] is explicitly enabled by the user.
+     */
+    val mapHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .addInterceptor(
+                OfflineTileInterceptor(
+                    offlineTileManager = offlineTileManager,
+                    isOnlineAllowed = { _uiState.value.data.useOnlineTiles }
+                )
+            )
+            .build()
+    }
 
     init {
-        val hasPermission = ContextCompat.checkSelfPermission(
+        val hasFine = ContextCompat.checkSelfPermission(
             application,
             android.Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        if (hasPermission) {
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            application,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasFine || hasCoarse) {
             _locationPermissionGranted.value = true
             _uiState.update { it.copy(data = it.data.copy(hasLocationPermission = true)) }
             locationRepository.requestCurrentLocation()
@@ -120,8 +146,12 @@ class MapsViewModel @Inject constructor(
     fun loadMapData() {
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch {
-            val regions = offlineTileManager.getDownloadedRegions()
-            val regionName = mapsRepository.getDownloadedRegionName()
+            val regions = withContext(Dispatchers.IO) {
+                offlineTileManager.getDownloadedRegions()
+            }
+            val regionName = withContext(Dispatchers.IO) {
+                mapsRepository.getDownloadedRegionName()
+            }
             _uiState.update {
                 it.copy(
                     isLoading = false,
@@ -153,7 +183,8 @@ class MapsViewModel @Inject constructor(
     }
 
     private fun observeActiveTrack(routeId: String) {
-        viewModelScope.launch {
+        activeTrackJob?.cancel()
+        activeTrackJob = viewModelScope.launch {
             locationRepository.observeRoutePoints(routeId).collect { points ->
                 _uiState.update { it.copy(data = it.data.copy(activeTrackPoints = points)) }
             }
@@ -161,6 +192,8 @@ class MapsViewModel @Inject constructor(
     }
 
     fun stopTracking() {
+        activeTrackJob?.cancel()
+        activeTrackJob = null
         viewModelScope.launch {
             locationRepository.endRoute()
             locationRepository.stopTracking()
@@ -205,6 +238,14 @@ class MapsViewModel @Inject constructor(
 
     fun toggleTrackback() {
         _uiState.update { it.copy(data = it.data.copy(isTrackback = !it.data.isTrackback)) }
+    }
+
+    fun toggleOnlineTiles() {
+        _uiState.update { it.copy(data = it.data.copy(useOnlineTiles = !it.data.useOnlineTiles)) }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
     }
 
     fun showSaveLocationDialog() {
@@ -290,7 +331,9 @@ class MapsViewModel @Inject constructor(
                     downloadError = progress.error
                 }
             }
-            val regions = offlineTileManager.getDownloadedRegions()
+            val regions = withContext(Dispatchers.IO) {
+                offlineTileManager.getDownloadedRegions()
+            }
             _uiState.update {
                 it.copy(
                     data = it.data.copy(

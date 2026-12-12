@@ -7,10 +7,14 @@ class MBTilesDatabase(private val path: String) {
 
     private var db: SQLiteDatabase? = null
 
+    @Synchronized
     fun open() {
+        db?.close()
+        db = null
         val file = File(path)
         file.parentFile?.mkdirs()
         db = SQLiteDatabase.openOrCreateDatabase(file, null).apply {
+            enableWriteAheadLogging()
             execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS metadata (
@@ -33,11 +37,13 @@ class MBTilesDatabase(private val path: String) {
         }
     }
 
+    @Synchronized
     fun close() {
         db?.close()
         db = null
     }
 
+    @Synchronized
     fun insertTile(z: Int, x: Int, y: Int, data: ByteArray) {
         val tmsY = (1L shl z) - 1 - y
         db?.compileStatement(
@@ -51,6 +57,7 @@ class MBTilesDatabase(private val path: String) {
         }
     }
 
+    @Synchronized
     fun getTile(z: Int, x: Int, y: Int): ByteArray? {
         val tmsY = (1L shl z) - 1 - y
         val cursor = db?.rawQuery(
@@ -62,6 +69,7 @@ class MBTilesDatabase(private val path: String) {
         }
     }
 
+    @Synchronized
     fun setMetadata(name: String, value: String) {
         db?.execSQL(
             "INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)",
@@ -69,6 +77,7 @@ class MBTilesDatabase(private val path: String) {
         )
     }
 
+    @Synchronized
     fun getMetadata(name: String): String? {
         val cursor = db?.rawQuery(
             "SELECT value FROM metadata WHERE name = ?",
@@ -79,6 +88,7 @@ class MBTilesDatabase(private val path: String) {
         }
     }
 
+    @Synchronized
     fun getTileCount(): Int {
         val cursor = db?.rawQuery("SELECT COUNT(*) FROM tiles", null)
         return cursor?.use {
@@ -87,13 +97,29 @@ class MBTilesDatabase(private val path: String) {
     }
 
     /**
-     * Batch transaction support: wrapping many insertTile() calls in a single
-     * explicit transaction avoids one fsync per INSERT (SQLite wraps every
-     * implicit statement in its own transaction). Callers should commit
-     * periodically (e.g. every 500 tiles) to balance throughput and crash
-     * recovery.
+     * Inserts many tiles in ONE transaction, entirely within a single call so the
+     * (thread-bound) SQLite transaction never spans coroutine thread hops.
      */
-    fun beginTransaction() { db?.beginTransaction() }
-    fun setTransactionSuccessful() { db?.setTransactionSuccessful() }
-    fun endTransaction() { db?.endTransaction() }
+    @Synchronized
+    fun insertTiles(tiles: List<Pair<TileCalculator.TileCoord, ByteArray>>) {
+        val database = db ?: return
+        database.beginTransaction()
+        try {
+            tiles.forEach { (c, data) -> insertTile(c.z, c.x, c.y, data) }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    /** Size of a stored tile in bytes without loading the blob (null if absent). */
+    @Synchronized
+    fun getTileSize(z: Int, x: Int, y: Int): Long? {
+        val tmsY = (1L shl z) - 1 - y
+        val cursor = db?.rawQuery(
+            "SELECT length(tile_data) FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
+            arrayOf(z.toString(), x.toString(), tmsY.toString())
+        )
+        return cursor?.use { if (it.moveToFirst()) it.getLong(0) else null }
+    }
 }

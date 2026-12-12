@@ -7,6 +7,7 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import okhttp3.OkHttpClient
 import java.io.File
 import javax.inject.Singleton
 
@@ -16,8 +17,11 @@ object MapsModule {
 
     @Provides
     @Singleton
-    fun provideOfflineTileManager(@ApplicationContext context: Context): OfflineTileManager {
+    fun provideOfflineTileManager(
+        @ApplicationContext context: Context,
+        okHttpClient: OkHttpClient
+    ): OfflineTileManager {
         val tilesDir = File(context.filesDir, "mapTiles")
-        return OfflineTileManager(tilesDir = tilesDir)
+        return OfflineTileManager(tilesDir = tilesDir, httpClient = okHttpClient)
     }
 }
