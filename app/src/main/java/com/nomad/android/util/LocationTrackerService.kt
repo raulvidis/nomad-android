@@ -128,13 +128,19 @@ class LocationTrackerService(
             } else {
                 startFallbackTracking()
             }
-            LocationForegroundService.start(context)
+            if (_isTracking.value) {
+                try {
+                    LocationForegroundService.start(context)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to start foreground service; continuing tracking", e)
+                }
+            }
         } catch (e: SecurityException) {
             Log.w(TAG, "Location permission revoked", e)
-            _isTracking.value = false
+            stopTracking()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to start tracking", e)
-            _isTracking.value = false
+            stopTracking()
         }
     }
 
@@ -269,7 +275,7 @@ class LocationTrackerService(
                 )
             } catch (e: SecurityException) {
                 Log.w(TAG, "Fallback location permission denied", e)
-                _isTracking.value = false
+                stopTracking()
             } catch (e: Exception) {
                 Log.w(TAG, "Fallback location updates request failed", e)
             }
