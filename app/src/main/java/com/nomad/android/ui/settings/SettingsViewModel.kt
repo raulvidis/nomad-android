@@ -10,12 +10,15 @@ import com.nomad.android.data.content.ContentPackManager
 import com.nomad.android.data.content.PackStatus
 import com.nomad.android.data.repository.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class ContentPackInfo(
@@ -25,7 +28,8 @@ data class ContentPackInfo(
     val size: String,
     val isDownloaded: Boolean,
     val downloadProgress: Float = 0f,
-    val isDownloading: Boolean = false
+    val isDownloading: Boolean = false,
+    val isComingSoon: Boolean = false
 )
 
 data class DownloadedModel(
@@ -61,18 +65,52 @@ class SettingsViewModel @Inject constructor(
         loadSettings()
         observeActiveDownloads()
         observeActiveVariant()
+        observeEngineStatus()
+    }
+
+    private suspend fun buildAiStatus(): AIEngineStatus = withContext(Dispatchers.IO) {
+        val current = aiEngineManager.engineStatus.value
+        current.copy(
+            isReady = try {
+                aiEngineManager.isAvailable()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                current.isReady
+            },
+            modelName = aiEngineManager.getModelName(),
+        )
+    }
+
+    private suspend fun loadDownloadedModels(): List<DownloadedModel> = withContext(Dispatchers.IO) {
+        val activeVariant = aiEngineManager.activeVariant.value
+        aiEngineManager.getDownloadedVariants().map { variant ->
+            DownloadedModel(variant = variant, isActive = variant == activeVariant)
+        }
+    }
+
+    private fun observeEngineStatus() {
+        viewModelScope.launch {
+            aiEngineManager.engineStatus.collect { status ->
+                _uiState.update { state ->
+                    state.copy(data = state.data.copy(aiStatus = status))
+                }
+            }
+        }
     }
 
     private fun loadSettings() {
         _uiState.update { it.copy(isLoading = true, error = null) }
 
         viewModelScope.launch {
-            val storageMetrics = settingsRepository.getStorageMetrics()
+            val storageMetrics = withContext(Dispatchers.IO) { settingsRepository.getStorageMetrics() }
             val packs = contentPackManager.getAvailablePacks().first()
             val active = contentPackManager.activeDownloads.value
 
             val contentPacks = packs.map { pack ->
                 val isActive = active.containsKey(pack.id)
+                val isComingSoon = pack.status.name == "COMING_SOON" ||
+                    (pack.status != PackStatus.DOWNLOADED && pack.downloadUrl == null)
                 ContentPackInfo(
                     id = pack.id,
                     name = pack.name,
@@ -80,20 +118,19 @@ class SettingsViewModel @Inject constructor(
                     size = contentPackManager.formatSize(pack.sizeBytes),
                     isDownloaded = pack.status == PackStatus.DOWNLOADED && !isActive,
                     isDownloading = isActive,
-                    downloadProgress = active[pack.id] ?: 0f
+                    downloadProgress = active[pack.id] ?: 0f,
+                    isComingSoon = isComingSoon,
                 )
             }
 
-            val activeVariant = aiEngineManager.activeVariant.value
-            val downloadedModels = aiEngineManager.getDownloadedVariants().map { variant ->
-                DownloadedModel(variant = variant, isActive = variant == activeVariant)
-            }
+            val downloadedModels = loadDownloadedModels()
+            val liveAiStatus = buildAiStatus()
 
             _uiState.update {
                 it.copy(
                     isLoading = false,
                     data = SettingsData(
-                        aiStatus = aiEngineStatus,
+                        aiStatus = liveAiStatus,
                         storageMetrics = storageMetrics,
                         contentPacks = contentPacks,
                         downloadedModels = downloadedModels
@@ -106,11 +143,16 @@ class SettingsViewModel @Inject constructor(
     private fun observeActiveVariant() {
         viewModelScope.launch {
             aiEngineManager.activeVariant.collect { activeVariant ->
+                val downloadedModels = withContext(Dispatchers.IO) {
+                    aiEngineManager.getDownloadedVariants().map { variant ->
+                        DownloadedModel(variant = variant, isActive = variant == activeVariant)
+                    }
+                }
+                val liveAiStatus = buildAiStatus()
                 _uiState.update { state ->
                     state.copy(data = state.data.copy(
-                        downloadedModels = aiEngineManager.getDownloadedVariants().map { variant ->
-                            DownloadedModel(variant = variant, isActive = variant == activeVariant)
-                        }
+                        downloadedModels = downloadedModels,
+                        aiStatus = liveAiStatus,
                     ))
                 }
             }
@@ -120,6 +162,22 @@ class SettingsViewModel @Inject constructor(
     private fun observeActiveDownloads() {
         viewModelScope.launch {
             contentPackManager.activeDownloads.collect { active ->
+                val currentPacks = _uiState.value.data.contentPacks
+                val finishedIds = currentPacks
+                    .filter { it.isDownloading && !active.containsKey(it.id) }
+                    .map { it.id }
+
+                val finishedStatuses = if (finishedIds.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        finishedIds.associateWith { id -> contentPackManager.isPackDownloaded(id) }
+                    }
+                } else {
+                    emptyMap()
+                }
+
+                val refreshedModels = if (finishedIds.isNotEmpty()) loadDownloadedModels() else null
+                val refreshedAiStatus = if (finishedIds.isNotEmpty()) buildAiStatus() else null
+
                 _uiState.update { state ->
                     state.copy(data = state.data.copy(
                         contentPacks = state.data.contentPacks.map { pack ->
@@ -129,8 +187,7 @@ class SettingsViewModel @Inject constructor(
                                     downloadProgress = active[pack.id] ?: 0f
                                 )
                             } else if (pack.isDownloading && !active.containsKey(pack.id)) {
-                                // Download just finished — check if file exists
-                                val isNowDownloaded = contentPackManager.isPackDownloaded(pack.id)
+                                val isNowDownloaded = finishedStatuses[pack.id] ?: false
                                 pack.copy(
                                     isDownloading = false,
                                     isDownloaded = isNowDownloaded,
@@ -139,7 +196,9 @@ class SettingsViewModel @Inject constructor(
                             } else {
                                 pack
                             }
-                        }
+                        },
+                        downloadedModels = refreshedModels ?: state.data.downloadedModels,
+                        aiStatus = refreshedAiStatus ?: state.data.aiStatus,
                     ))
                 }
             }
@@ -148,7 +207,7 @@ class SettingsViewModel @Inject constructor(
 
     fun downloadPack(packId: String) {
         val pack = _uiState.value.data.contentPacks.find { it.id == packId } ?: return
-        if (pack.isDownloaded || pack.isDownloading) return
+        if (pack.isDownloaded || pack.isDownloading || pack.isComingSoon) return
 
         _uiState.update { it.copy(error = null) }
 
@@ -171,6 +230,9 @@ class SettingsViewModel @Inject constructor(
                         ))
                     }
                 }
+                val storageMetrics = withContext(Dispatchers.IO) { settingsRepository.getStorageMetrics() }
+                val downloadedModels = loadDownloadedModels()
+                val liveAiStatus = buildAiStatus()
                 // Mark as downloaded without full reload (avoids loading flash)
                 _uiState.update {
                     it.copy(data = it.data.copy(
@@ -181,9 +243,13 @@ class SettingsViewModel @Inject constructor(
                                 downloadProgress = 1f
                             ) else p
                         },
-                        storageMetrics = settingsRepository.getStorageMetrics()
+                        storageMetrics = storageMetrics,
+                        downloadedModels = downloadedModels,
+                        aiStatus = liveAiStatus,
                     ))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(

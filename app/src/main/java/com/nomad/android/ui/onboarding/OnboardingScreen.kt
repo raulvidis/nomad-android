@@ -23,14 +23,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -91,7 +89,14 @@ fun OnboardingScreen(
                 onSelectModel = { viewModel.selectModel(it) },
                 onDownloadModel = { viewModel.downloadSelectedModel() },
             ) { viewModel.nextStep() }
-            3 -> DownloadPackStep { viewModel.nextStep() }
+            3 -> DownloadPackStep(
+                selectedModel = uiState.data.selectedModel,
+                downloadProgress = uiState.data.downloadProgress,
+                isDownloading = uiState.data.isDownloadingModel,
+                isDownloaded = uiState.data.isModelDownloaded,
+                downloadError = uiState.data.downloadError,
+                onAdvance = { viewModel.nextStep() },
+            )
             else -> WelcomeStep { viewModel.completeOnboarding() }
         }
     }
@@ -113,6 +118,7 @@ private fun BootSequenceStep(onAdvance: () -> Unit) {
 
     LaunchedEffect(Unit) {
         for (lineIndex in lines.indices) {
+            visibleLines = lineIndex + 1
             currentText = ""
             charIndex = 0
             while (charIndex < lines[lineIndex].length) {
@@ -121,7 +127,6 @@ private fun BootSequenceStep(onAdvance: () -> Unit) {
                 delay(25)
             }
             currentText = lines[lineIndex]
-            visibleLines = lineIndex + 1
             delay(300)
         }
         delay(1500)
@@ -259,7 +264,8 @@ private fun ModelSelectionStep(
         }
     }
 
-    var selectedIndex by remember { mutableIntStateOf(0) }
+    val initialIndex = models.indexOfFirst { it.first == selectedModel }.takeIf { it >= 0 } ?: 0
+    var selectedIndex by remember(selectedModel) { mutableIntStateOf(initialIndex) }
     var showDownloadPrompt by remember { mutableStateOf(false) }
 
     Column(
@@ -388,32 +394,43 @@ private fun ModelSelectionStep(
 }
 
 @Composable
-private fun DownloadPackStep(onAdvance: () -> Unit) {
-    val files = listOf(
-        "first_aid.json" to 0.1f,
-        "survival.json" to 0.3f,
-        "maps_region.pmtiles" to 0.7f,
-    )
-
-    var progress by remember { mutableFloatStateOf(0f) }
-    var visibleFiles by remember { mutableIntStateOf(0) }
-
+private fun DownloadPackStep(
+    selectedModel: String,
+    downloadProgress: Float,
+    isDownloading: Boolean,
+    isDownloaded: Boolean,
+    downloadError: String?,
+    onAdvance: () -> Unit,
+) {
     val animatedProgress by animateFloatAsState(
-        targetValue = progress,
-        animationSpec = tween(durationMillis = 800, easing = LinearEasing),
+        targetValue = when {
+            isDownloaded -> 1f
+            isDownloading -> downloadProgress.coerceIn(0f, 1f)
+            else -> 0f
+        },
+        animationSpec = tween(durationMillis = 250, easing = LinearEasing),
         label = "downloadProgress",
     )
 
-    LaunchedEffect(Unit) {
-        for ((index, fileProgress) in files.withIndex()) {
-            progress = fileProgress.second
-            delay(800)
-            visibleFiles = index + 1
-        }
-        progress = 1f
-        delay(800)
-        onAdvance()
+    val modelStatusLabel = when {
+        downloadError != null -> "[ERROR]"
+        isDownloaded -> "[OK]"
+        isDownloading -> "[${(downloadProgress * 100).toInt()}%]"
+        else -> "[SKIPPED - DOWNLOAD IN SETTINGS]"
     }
+    val modelStatusColor = when {
+        downloadError != null -> TertiaryAmber
+        isDownloaded -> PhosphorGreen
+        isDownloading -> TertiaryAmber
+        else -> PhosphorGreenDim
+    }
+
+    val packRows = listOf(
+        Triple("survival_content.json", "[BUNDLED]", PhosphorGreen),
+        Triple(selectedModel.ifBlank { "AI Model" }, modelStatusLabel, modelStatusColor),
+        Triple("Wikipedia Archive (ZIM)", "[COMING SOON]", PhosphorGreenDim),
+        Triple("Offline Regional Maps", "[COMING SOON]", PhosphorGreenDim),
+    )
 
     Column(
         modifier = Modifier
@@ -422,7 +439,7 @@ private fun DownloadPackStep(onAdvance: () -> Unit) {
         verticalArrangement = Arrangement.Center,
     ) {
         Text(
-            text = "INITIAL DATA PACK",
+            text = "INITIAL DATA PACKS",
             color = TertiaryAmber,
             fontFamily = SpaceGroteskBold,
             fontSize = 18.sp,
@@ -430,27 +447,33 @@ private fun DownloadPackStep(onAdvance: () -> Unit) {
         )
 
         Text(
-            text = "Downloading essential survival content...",
+            text = when {
+                isDownloading -> "Downloading $selectedModel..."
+                isDownloaded -> "AI model ready. Additional packs can be managed in Settings."
+                downloadError != null -> "Download failed: $downloadError"
+                else -> "Bundled survival guide is ready. Download AI models anytime in Settings."
+            },
             color = PhosphorGreenDim,
             fontFamily = SpaceGroteskRegular,
             fontSize = 13.sp,
             modifier = Modifier.padding(bottom = 20.dp),
         )
 
-        TerminalProgressBar(
-            progress = animatedProgress,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(20.dp),
-        )
+        if (isDownloading || isDownloaded) {
+            TerminalProgressBar(
+                progress = animatedProgress,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(20.dp),
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+        }
 
-        Spacer(modifier = Modifier.height(16.dp))
-
-        for (i in 0 until visibleFiles) {
+        packRows.forEach { (name, status, statusColor) ->
             val annotated = buildAnnotatedString {
-                append(files[i].first + " ")
-                withStyle(SpanStyle(color = PhosphorGreen)) {
-                    append("[OK]")
+                append("$name ")
+                withStyle(SpanStyle(color = statusColor)) {
+                    append(status)
                 }
             }
             Text(
@@ -458,9 +481,17 @@ private fun DownloadPackStep(onAdvance: () -> Unit) {
                 color = PhosphorGreenDim,
                 fontFamily = SpaceGroteskRegular,
                 fontSize = 12.sp,
-                modifier = Modifier.padding(bottom = 4.dp),
+                modifier = Modifier.padding(bottom = 6.dp),
             )
         }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        TerminalButton(
+            text = if (isDownloading) "CONTINUE IN BACKGROUND" else "CONTINUE",
+            onClick = onAdvance,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

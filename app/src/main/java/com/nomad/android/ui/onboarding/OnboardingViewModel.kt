@@ -11,6 +11,8 @@ import com.nomad.android.data.content.ContentPackManager
 import com.nomad.android.data.repository.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +35,9 @@ data class OnboardingData(
     val hardwareInfo: HardwareInfo? = null,
     val selectedModel: String = "",
     val downloadProgress: Float = 0f,
+    val isDownloadingModel: Boolean = false,
+    val isModelDownloaded: Boolean = false,
+    val downloadError: String? = null,
     val isComplete: Boolean = false
 )
 
@@ -55,31 +60,47 @@ class OnboardingViewModel @Inject constructor(
 
     val isOnboardingComplete: Flow<Boolean> = settingsRepository.isOnboardingComplete
 
+    private val _isAiReady = MutableStateFlow(false)
+    /** True when a usable on-device model is present (drives the status bar). */
+    val isAiReady: StateFlow<Boolean> = _isAiReady.asStateFlow()
+
     init {
         scanHardware()
+        refreshAiStatus()
+    }
+
+    fun refreshAiStatus() {
+        viewModelScope.launch {
+            _isAiReady.value = withContext(Dispatchers.IO) {
+                try { aiEngine.isAvailable() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { false }
+            }
+        }
     }
 
     private fun scanHardware() {
         viewModelScope.launch {
-            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val memoryInfo = ActivityManager.MemoryInfo()
-            activityManager.getMemoryInfo(memoryInfo)
-            val totalRamMB = memoryInfo.totalMem / (1024 * 1024)
-
-            val recommendedModel = LlamaCppEngine.recommendedVariant(totalRamMB)
+            val (hardwareInfo, recommendedModel) = withContext(Dispatchers.IO) {
+                val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                val memoryInfo = ActivityManager.MemoryInfo()
+                activityManager.getMemoryInfo(memoryInfo)
+                val totalRamMB = memoryInfo.totalMem / (1024 * 1024)
+                val availableStorageMB = android.os.StatFs(context.filesDir.path).availableBytes / (1024 * 1024)
+                val info = HardwareInfo(
+                    totalRamMB = totalRamMB,
+                    hasAICore = false,
+                    hasNPU = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q,
+                    hasGPU = true,
+                    availableStorageMB = availableStorageMB
+                )
+                info to LlamaCppEngine.recommendedVariant(totalRamMB)
+            }
 
             _uiState.update {
                 it.copy(
                     isLoading = false,
                     data = OnboardingData(
                         currentStep = 0,
-                        hardwareInfo = HardwareInfo(
-                            totalRamMB = totalRamMB,
-                            hasAICore = false,
-                            hasNPU = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q,
-                            hasGPU = true,
-                            availableStorageMB = android.os.StatFs(context.filesDir.path).availableBytes / (1024 * 1024)
-                        ),
+                        hardwareInfo = hardwareInfo,
                         selectedModel = recommendedModel.displayName
                     )
                 )
@@ -114,14 +135,44 @@ class OnboardingViewModel @Inject constructor(
             LlamaCppEngine.ModelVariant.LFM2_5_230M -> "ai_lfm2_5"
         }
         viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    data = it.data.copy(
+                        isDownloadingModel = true,
+                        isModelDownloaded = false,
+                        downloadProgress = 0f,
+                        downloadError = null,
+                    )
+                )
+            }
             try {
                 contentPackManager.downloadPack(packId).collect { progress ->
                     _uiState.update {
                         it.copy(data = it.data.copy(downloadProgress = progress))
                     }
                 }
+                _uiState.update {
+                    it.copy(
+                        data = it.data.copy(
+                            isDownloadingModel = false,
+                            isModelDownloaded = true,
+                            downloadProgress = 1f,
+                        )
+                    )
+                }
+                refreshAiStatus()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("OnboardingViewModel", "Model download failed", e)
+                _uiState.update {
+                    it.copy(
+                        data = it.data.copy(
+                            isDownloadingModel = false,
+                            downloadError = e.message ?: "Download failed",
+                        )
+                    )
+                }
             }
         }
     }

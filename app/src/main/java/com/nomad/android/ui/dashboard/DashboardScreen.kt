@@ -27,9 +27,7 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import com.nomad.android.R
 import com.nomad.android.ui.components.TerminalCard
-import com.nomad.android.ui.components.TerminalEmptyScreen
 import com.nomad.android.ui.components.TerminalErrorScreen
-import com.nomad.android.ui.components.TerminalListTile
 import com.nomad.android.ui.components.TerminalLoadingScreen
 import com.nomad.android.ui.components.TerminalProgressBar
 import com.nomad.android.ui.components.TerminalSectionHeader
@@ -165,21 +163,6 @@ private fun DashboardContent(
                     )
                 }
             }
-        }
-
-        if (data.recentActivity.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                TerminalSectionHeader(text = "Recent Activity")
-                data.recentActivity.forEach { activity ->
-                    TerminalListTile(
-                        title = activity,
-                        subtitle = null,
-                        onClick = {},
-                    )
-                }
-            }
-        } else {
-            TerminalEmptyScreen(message = "No recent activity")
         }
 
         TerminalCard(header = "Storage") {

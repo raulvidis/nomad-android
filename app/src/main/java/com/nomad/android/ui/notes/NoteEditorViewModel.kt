@@ -65,18 +65,29 @@ class NoteEditorViewModel @Inject constructor(
     }
 
     fun saveCurrentNote() {
-        val state = _uiState.value
-        val title = state.title.ifBlank { "Untitled" }
+        viewModelScope.launch { persistCurrentNote() }
+    }
+
+    /** Saves, waits for the write to finish, then invokes [onDone] (so a pop can't cancel the save). */
+    fun saveAndNavigateBack(onDone: () -> Unit) {
         viewModelScope.launch {
-            val result = noteRepository.saveNote(title, state.content, state.noteId.let { if (it > 0) it else null })
-            if (result.isError) {
-                _uiState.update { it.copy(error = result.exceptionOrNull()?.message ?: "Failed to save note") }
-            } else {
-                // Reconcile the row id so a subsequent save updates the same
-                // row instead of inserting a duplicate (noteId starts at -1).
-                result.getOrNull()?.takeIf { it > 0 }?.let { newId ->
-                    _uiState.update { it.copy(noteId = newId) }
-                }
+            persistCurrentNote()
+            onDone()
+        }
+    }
+
+    private suspend fun persistCurrentNote() {
+        val state = _uiState.value
+        if (state.isLoading) return // existing note not loaded yet; saving would clobber it with blanks
+        val title = state.title.ifBlank { "Untitled" }
+        val result = noteRepository.saveNote(title, state.content, state.noteId.let { if (it > 0) it else null })
+        if (result.isError) {
+            _uiState.update { it.copy(error = result.exceptionOrNull()?.message ?: "Failed to save note") }
+        } else {
+            // Reconcile the row id so a subsequent save updates the same
+            // row instead of inserting a duplicate (noteId starts at -1).
+            result.getOrNull()?.takeIf { it > 0 }?.let { newId ->
+                _uiState.update { it.copy(noteId = newId) }
             }
         }
     }

@@ -1,18 +1,15 @@
 package com.nomad.android.ui.settings
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,10 +37,10 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nomad.android.BuildConfig
 import com.nomad.android.R
 import com.nomad.android.ui.components.TerminalButton
 import com.nomad.android.ui.components.TerminalButtonSize
-import com.nomad.android.ui.components.TerminalButtonVariant
 import com.nomad.android.ui.components.TerminalProgressBar
 import com.nomad.android.ui.theme.BackgroundDark
 import com.nomad.android.ui.theme.OutlineVariant
@@ -97,8 +94,6 @@ fun SettingsScreen(
         AiEngineCard(uiState, viewModel)
         StorageCard(uiState)
         ContentPacksCard(uiState, viewModel)
-        AmbientDataSection(uiState)
-        TerminalLogSection()
     }
 }
 
@@ -125,7 +120,7 @@ private fun PageHeader() {
                 ),
             )
             Text(
-                text = "VER: 4.0.2-OMEGA",
+                text = "VER: ${BuildConfig.VERSION_NAME}",
                 color = PhosphorGreenDim,
                 fontFamily = SpaceGroteskRegular,
                 fontSize = 10.sp,
@@ -159,12 +154,13 @@ private fun AiEngineCard(uiState: SettingsUiState, viewModel: SettingsViewModel)
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .height(IntrinsicSize.Min)
             .background(SurfaceContainerLow),
     ) {
         Box(
             modifier = Modifier
                 .width(4.dp)
-                .fillMaxSize()
+                .fillMaxHeight()
                 .background(PhosphorGreen),
         )
         Column(
@@ -352,62 +348,6 @@ private fun StorageCard(uiState: SettingsUiState) {
 }
 
 @Composable
-private fun AmbientDataSection(uiState: SettingsUiState) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(SurfaceContainerLowest)
-            .padding(12.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(80.dp)
-                .background(SurfaceContainerLow.copy(alpha = 0.5f))
-                .border(1.dp, OutlineVariant),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "[ SIGNAL MONITOR ]",
-                color = PhosphorGreenDim.copy(alpha = 0.4f),
-                fontFamily = SpaceGroteskRegular,
-                fontSize = 11.sp,
-                letterSpacing = 0.05.em,
-            )
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            AmbientStat("LATENCY", "N/A")
-            AmbientStat("NODES", "N/A")
-            AmbientStat("PKT_LOSS", "N/A")
-        }
-    }
-}
-
-@Composable
-private fun AmbientStat(label: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            text = label,
-            color = PhosphorGreenDim,
-            fontFamily = SpaceGroteskRegular,
-            fontSize = 9.sp,
-            letterSpacing = 0.05.em,
-        )
-        Text(
-            text = value,
-            color = PhosphorGreen,
-            fontFamily = SpaceGroteskSemiBold,
-            fontSize = 12.sp,
-            letterSpacing = 0.05.em,
-        )
-    }
-}
-
-@Composable
 private fun ContentPacksCard(
     uiState: SettingsUiState,
     viewModel: SettingsViewModel,
@@ -443,7 +383,7 @@ private fun ContentPacksCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "${uiState.data.contentPacks.count { !it.isDownloaded && !it.isDownloading }} UPDATES AVAILABLE",
+                        text = "${uiState.data.contentPacks.count { !it.isDownloaded && !it.isDownloading && !it.isComingSoon }} AVAILABLE",
                         color = BackgroundDark,
                         fontFamily = SpaceGroteskSemiBold,
                         fontSize = 9.sp,
@@ -477,19 +417,18 @@ private fun ContentPacksCard(
                     .fillMaxWidth()
                     .height(40.dp)
                     .border(
-                        width = 2.dp,
-                        color = PhosphorGreenDim.copy(alpha = 0.5f),
+                        width = 1.dp,
+                        color = OutlineVariant,
                         shape = RoundedCornerShape(0.dp),
                     )
-                    .clickable { }
                     .background(Color.Transparent),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "LOAD EXTERNAL ARCHIVE +",
-                    color = PhosphorGreenDim,
+                    text = "LOAD EXTERNAL ARCHIVE [COMING SOON]",
+                    color = PhosphorGreenDim.copy(alpha = 0.5f),
                     fontFamily = SpaceGroteskSemiBold,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     letterSpacing = 0.05.em,
                 )
             }
@@ -555,6 +494,15 @@ private fun ContentPackItem(
                             letterSpacing = 0.05.em,
                         )
                     }
+                    pack.isComingSoon -> {
+                        Text(
+                            text = "COMING SOON",
+                            color = PhosphorGreenDim.copy(alpha = 0.6f),
+                            fontFamily = SpaceGroteskSemiBold,
+                            fontSize = 10.sp,
+                            letterSpacing = 0.05.em,
+                        )
+                    }
                     else -> {
                         TerminalButton(
                             text = "GET",
@@ -598,83 +546,5 @@ private fun ContentPackItem(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun TerminalLogSection() {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(SurfaceContainerLowest)
-            .border(1.dp, OutlineVariant)
-            .padding(12.dp),
-    ) {
-        Text(
-            text = "SYSTEM LOG",
-            color = PhosphorGreen,
-                    fontFamily = SpaceGroteskBold,
-            fontSize = 12.sp,
-            letterSpacing = 0.05.em,
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(PhosphorGreenDim.copy(alpha = 0.3f)),
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-
-        val logLines = listOf(
-            "[OK] Core telemetry initialized",
-            "[OK] Memory bank scan complete",
-            "[--] Loading content indices...",
-            "[OK] Storage subsystem online",
-            "[OK] AI engine handshake verified",
-            "[OK] Pack integrity checks passed",
-            "[--] Monitoring node connections...",
-        )
-
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            logLines.forEach { line ->
-                val lineColor = when {
-                    line.startsWith("[OK]") -> PhosphorGreenDim
-                    line.startsWith("[--]") -> PhosphorGreenDim.copy(alpha = 0.5f)
-                    else -> PhosphorGreenDim
-                }
-                Text(
-                    text = line,
-                    color = lineColor,
-                    fontFamily = SpaceGroteskRegular,
-                    fontSize = 10.sp,
-                    letterSpacing = 0.02.em,
-                )
-            }
-
-            BlinkingCursor()
-        }
-    }
-}
-
-@Composable
-private fun BlinkingCursor() {
-    val infiniteTransition = rememberInfiniteTransition(label = "cursorBlink")
-    val cursorAlpha by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 530),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "cursorAlpha",
-    )
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = "> _",
-            color = PhosphorGreen.copy(alpha = cursorAlpha),
-            fontFamily = SpaceGroteskRegular,
-            fontSize = 10.sp,
-        )
     }
 }

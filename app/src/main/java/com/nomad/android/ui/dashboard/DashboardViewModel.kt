@@ -9,19 +9,20 @@ import com.nomad.android.data.ai.AIEngineType
 import com.nomad.android.data.repository.ContentPackRepository
 import com.nomad.android.data.repository.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class DashboardData(
     val aiStatus: AIEngineStatus? = null,
     val storageMetrics: SettingsRepository.StorageMetrics? = null,
     val contentPackCount: Int = 0,
-    val recentActivity: List<String> = emptyList()
 )
 
 data class DashboardUiState(
@@ -52,15 +53,19 @@ class DashboardViewModel @Inject constructor(
         _uiState.update { it.copy(isLoading = true, error = null) }
 
         viewModelScope.launch {
-            val storageMetrics = settingsRepository.getStorageMetrics()
+            val storageMetrics = withContext(Dispatchers.IO) {
+                settingsRepository.getStorageMetrics()
+            }
 
-            val aiStatus = AIEngineStatus(
-                engineType = AIEngineType.LLAMACPP_MINICPM5,
-                isReady = aiEngineManager.isAvailable(),
-                modelName = aiEngineManager.getModelName(),
-                ramRequired = "${aiEngineManager.getDeviceInfo().totalRamMB}MB total",
-                modelSize = "${aiEngineManager.getModelSizeMB()} MB"
-            )
+            val aiStatus = withContext(Dispatchers.IO) {
+                AIEngineStatus(
+                    engineType = AIEngineType.fromVariant(aiEngineManager.activeVariant.value),
+                    isReady = aiEngineManager.isAvailable(),
+                    modelName = aiEngineManager.getModelName(),
+                    ramRequired = "${aiEngineManager.getDeviceInfo().totalRamMB}MB total",
+                    modelSize = "${aiEngineManager.getModelSizeMB()} MB"
+                )
+            }
 
             // Get content pack count from the database (first emission only)
             var packCount = 0
@@ -76,11 +81,6 @@ class DashboardViewModel @Inject constructor(
                         aiStatus = aiStatus,
                         storageMetrics = storageMetrics,
                         contentPackCount = packCount,
-                        recentActivity = listOf(
-                            "System initialized",
-                            "AI engine loaded",
-                            "${packCount} content packs scanned"
-                        )
                     )
                 )
             }
