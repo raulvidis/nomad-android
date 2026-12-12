@@ -448,4 +448,43 @@ class LocationRepositoryTest {
         assertTrue(result.isSuccess)
         verify(trackRouteDao, never()).finalizeRoute(any(), any(), any(), any(), any())
     }
+
+    // --- P0/P1 regressions ---
+
+    @Test(expected = kotlinx.coroutines.CancellationException::class)
+    fun `beginRoute rethrows CancellationException`() = runTest {
+        whenever(trackRouteDao.insert(any())).thenThrow(kotlinx.coroutines.CancellationException("c"))
+        repository.beginRoute()
+    }
+
+    @Test
+    fun `beginRoute inserts route before activating it`() = runTest {
+        val order = inOrder(trackRouteDao, trackerService)
+        repository.beginRoute()
+        order.verify(trackRouteDao).insert(any())
+        order.verify(trackerService).activeRouteId = any()
+    }
+
+    @Test
+    fun `endRoute clears active route before finalizing`() = runTest {
+        whenever(trackerService.activeRouteId).thenReturn("r1")
+        whenever(snapshotDao.getByRouteId("r1")).thenReturn(emptyList())
+        repository.endRoute()
+        val order = inOrder(trackerService, trackRouteDao)
+        order.verify(trackerService).activeRouteId = null
+        order.verify(trackRouteDao).finalizeRoute(any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun `saveCurrentLocation rejects blank name`() = runTest {
+        val result = repository.saveCurrentLocation("  ", "")
+        assertTrue(result.isError)
+        verify(savedPointDao, never()).insert(any())
+    }
+
+    @Test
+    fun `cleanOldSnapshots rejects negative days`() = runTest {
+        assertTrue(repository.cleanOldSnapshots(-1).isError)
+        verify(snapshotDao, never()).deleteOlderThan(any())
+    }
 }

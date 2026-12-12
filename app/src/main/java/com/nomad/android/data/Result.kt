@@ -23,6 +23,8 @@ sealed class Result<out T> {
 
         suspend fun <T> runCatching(block: suspend () -> T): Result<T> = try {
             Success(block())
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Error(e.message ?: "Unknown error", e)
         }

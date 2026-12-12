@@ -8,6 +8,7 @@ import com.nomad.android.data.local.dao.SettingsDao
 import com.nomad.android.data.local.entity.SettingsEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,8 +20,9 @@ class SettingsRepository @Inject constructor(
     private val context: Context
 ) {
     fun getSetting(key: String): Flow<Result<String?>> =
-        settingsDao.getAll()
-            .map { list -> Result.success(list.find { it.key == key }?.value) as Result<String?> }
+        settingsDao.observeValue(key)
+            .distinctUntilChanged()
+            .map { Result.success(it) as Result<String?> }
             .catch { emit(Result.error("Failed to read setting", it)) }
 
     suspend fun setSetting(key: String, value: String): Result<Unit> =

@@ -39,8 +39,11 @@ class NoteRepository @Inject constructor(
     suspend fun deleteNote(id: Long): Result<Unit> =
         Result.runCatching { noteDao.delete(id) }
 
+    private fun escapeLike(q: String): String =
+        q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     fun searchNotes(query: String): Flow<Result<List<NoteEntity>>> =
-        noteDao.search(query)
+        noteDao.search(escapeLike(query))
             .map { Result.success(it) }
             .catch { emit(Result.error("Search failed", it)) }
 }
